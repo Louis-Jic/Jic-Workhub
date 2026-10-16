@@ -26,3 +26,17 @@ test("六個員工頁面各有專屬的正方形 PNG 分頁圖示", () => {
 
   assert.equal(iconPaths.size, pages.length);
 });
+
+test("登入頁使用 JIC 圖片作為分頁圖示", () => {
+  const html = fs.readFileSync(new URL("../login.html", import.meta.url), "utf8");
+  const links = html.match(/<link\b[^>]*\brel="icon"[^>]*>/g) ?? [];
+
+  assert.equal(links.length, 1);
+  assert.match(links[0], /\btype="image\/png"/);
+  assert.ok(links[0].includes('href="assets/favicons/login.png"'));
+
+  const png = fs.readFileSync(new URL("../assets/favicons/login.png", import.meta.url));
+  assert.equal(png.subarray(0, 8).toString("hex"), "89504e470d0a1a0a");
+  assert.ok(png.readUInt32BE(16) > 0);
+  assert.ok(png.readUInt32BE(20) > 0);
+});
