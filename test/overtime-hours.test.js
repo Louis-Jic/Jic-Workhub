@@ -45,5 +45,5 @@ test("加班表單預設為整天且不顯示說明文字", () => {
   const html = fs.readFileSync(new URL("../overtime.html", import.meta.url), "utf8");
   assert.match(source, /id="overtimeFullDay"[^>]*checked/);
   assert.doesNotMatch(source, /overtimeFullDayHelp/);
-  assert.match(html, /overtime\.js\?v=20261014-4/);
+  assert.match(html, /overtime\.js\?v=20261016-1/);
 });

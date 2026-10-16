@@ -8,6 +8,7 @@ import {
 } from "https://www.gstatic.com/firebasejs/11.10.0/firebase-firestore.js";
 import { db, requireAuth, bindLogout, mountPageShell, qs, badge, fmtDateTime, getWorkSettings, showToast } from "./app.js";
 import { calculateDailyOvertimeHours, fullDayOvertimeRangeValues } from "./overtime-hours.js";
+import { overtimePrintDocumentHtml } from "./overtime-print-template.js";
 
 mountPageShell("加班申請", "建立加班單並選擇是否轉補休");
 const profile = await requireAuth();
@@ -112,7 +113,7 @@ async function render() {
           <td>${escapeHtml(row.location || "-")}</td>
           <td>${storedOvertimeHours(row.hours)}</td>
           <td>${row.convertToCompTime ? "是" : "否"}</td>
-          <td>${badge(row.status)}</td>
+          <td>${badge(row.status)}${row.status === "voided" && row.voidReason ? `<div class="small text-danger mt-1">無效原因：${escapeHtml(row.voidReason)}</div>` : ""}</td>
           <td><button class="btn btn-sm btn-outline-primary" type="button" data-print-overtime="${row.id}">列印PDF</button></td>
         </tr>`;
       }).join("")
@@ -135,130 +136,12 @@ function openOvertimePrintView(row) {
     return;
   }
   popup.document.open();
-  popup.document.write(overtimePrintHtml(row));
+  popup.document.write(overtimePrintDocumentHtml(row, {
+    fallbackName: profile.name,
+    fallbackDepartment: profile.department
+  }));
   popup.document.close();
   popup.focus();
-}
-
-function overtimePrintHtml(row) {
-  const start = toDate(row.startTime);
-  const end = toDate(row.endTime);
-  const totalMinutes = Math.round(storedOvertimeHours(row.hours) * 60);
-  const hours = Math.floor(totalMinutes / 60);
-  const minutes = totalMinutes % 60;
-  return `<!doctype html>
-<html lang="zh-Hant">
-<head>
-  <meta charset="utf-8">
-  <title>加班申請單 - ${escapeHtml(row.userName || profile.name || "")}</title>
-  <style>
-    @page { size: A4 portrait; margin: 9mm 12mm; }
-    * { box-sizing: border-box; }
-    html, body { width: 210mm; min-height: 297mm; }
-    body { margin: 0; background: #fff; color: #000; font-family: "DFKai-SB", "標楷體", "Microsoft JhengHei", serif; }
-    .sheet { width: 186mm; margin: 0 auto; page-break-inside: avoid; }
-    .form-copy { min-height: 131mm; padding-top: 3mm; }
-    .company { text-align: center; font-size: 17pt; letter-spacing: .42em; padding-left: .42em; margin-bottom: 3mm; }
-    .title { text-align: center; font-size: 20pt; font-weight: 700; letter-spacing: .32em; padding: 0 0 2.5mm .32em; margin-bottom: 5mm; border-bottom: 3px double #000; }
-    table { width: 100%; border-collapse: collapse; table-layout: fixed; font-size: 11.5pt; line-height: 1.35; border: 2px solid #000; }
-    td { border: 1px solid #000; height: 11.5mm; padding: 1.7mm 2.2mm; vertical-align: middle; overflow-wrap: anywhere; }
-    .label { text-align: center; font-weight: 700; white-space: nowrap; }
-    .center { text-align: center; }
-    .date-cell { letter-spacing: .18em; }
-    .period-label { text-align: center; font-weight: 700; font-size: 11pt; line-height: 1.35; }
-    .period-cell { font-size: 10.5pt; padding: 1.7mm 2.2mm; white-space: nowrap; }
-    .period-line { display: flex; align-items: center; justify-content: space-between; gap: .6mm; width: 100%; }
-    .period-prefix { font-weight: 700; }
-    .hours-cell { font-size: 12pt; letter-spacing: .12em; }
-    .description-label { text-align: center; font-weight: 700; font-size: 12pt; line-height: 1.5; }
-    .description { height: 23mm; vertical-align: top; padding: 3mm 4mm; white-space: pre-wrap; }
-    .method { text-align: center; font-size: 12pt; }
-    .signature { text-align: center; }
-    .print-actions { margin: 6mm auto 0; text-align: center; }
-    .print-actions button { font: 16px "Microsoft JhengHei", sans-serif; padding: 8px 18px; }
-    @media print {
-      html, body { width: auto; min-height: auto; }
-      .sheet { width: 100%; }
-      .form-copy { break-inside: avoid; }
-      .print-actions { display: none; }
-    }
-  </style>
-</head>
-<body>
-  <div class="sheet">
-    <div class="form-copy">
-      <div class="company">竣貿國際股份有限公司</div>
-      <div class="title">加班申請單</div>
-      <table>
-        <colgroup>
-          <col style="width: 12%;">
-          <col style="width: 13%;">
-          <col style="width: 12%;">
-          <col style="width: 13%;">
-          <col style="width: 10%;">
-          <col style="width: 16%;">
-          <col style="width: 12%;">
-          <col style="width: 12%;">
-        </colgroup>
-        <tr>
-          <td class="label">中華民國</td>
-          <td colspan="5" class="center date-cell">${start.getFullYear() - 1911} 年 ${start.getMonth() + 1} 月 ${start.getDate()} 日</td>
-          <td class="label">星期</td>
-          <td class="center">${weekdayLabel(start)}</td>
-        </tr>
-        <tr>
-          <td class="label">單位</td>
-          <td class="center">${escapeHtml(row.department || profile.department || "")}</td>
-          <td class="label">地點</td>
-          <td class="center">${escapeHtml(row.location || "")}</td>
-          <td rowspan="2" class="period-label">加班期間</td>
-          <td colspan="3" class="period-cell">${rocPeriodLine("自", start)}</td>
-        </tr>
-        <tr>
-          <td class="label">姓名</td>
-          <td class="center">${escapeHtml(row.userName || profile.name || "")}</td>
-          <td class="label">申請方式</td>
-          <td class="center">${row.convertToCompTime ? "時數補休" : "請領加班費"}</td>
-          <td colspan="3" class="period-cell">${rocPeriodLine("至", end)}</td>
-        </tr>
-        <tr>
-          <td class="label" colspan="2">加班時數</td>
-          <td colspan="6" class="center hours-cell">計 ${hours} 小時 ${minutes} 分</td>
-        </tr>
-        <tr>
-          <td colspan="2" class="description-label">備註及工作說明</td>
-          <td colspan="6" class="description">${escapeHtml(row.reason || "")}</td>
-        </tr>
-        <tr>
-          <td colspan="2" class="label">勾選申請方式</td>
-          <td colspan="3" class="method">${row.convertToCompTime ? "☑" : "□"} 時數補休</td>
-          <td colspan="3" class="method">${row.convertToCompTime ? "□" : "☑"} 請領加班費</td>
-        </tr>
-        <tr>
-          <td colspan="2" class="label">核准簽章</td>
-          <td colspan="2" class="signature">${escapeHtml(row.approvedByName || "")}</td>
-          <td colspan="2" class="label">會計人員</td>
-          <td colspan="2" class="signature"></td>
-        </tr>
-      </table>
-    </div>
-    <div class="print-actions"><button onclick="window.print()">列印 / 另存 PDF</button></div>
-  </div>
-</body>
-</html>`;
-}
-
-function toDate(value) {
-  if (!value) return new Date("");
-  return value.toDate ? value.toDate() : new Date(value);
-}
-
-function weekdayLabel(date) {
-  return ["日", "一", "二", "三", "四", "五", "六"][date.getDay()] || "";
-}
-
-function rocPeriodLine(prefix, date) {
-  return `<div class="period-line"><span class="period-prefix">${prefix}</span><span>民國</span><span>${date.getFullYear() - 1911}</span><span>年</span><span>${date.getMonth() + 1}</span><span>月</span><span>${date.getDate()}</span><span>日</span><span>${String(date.getHours()).padStart(2, "0")}</span><span>時</span><span>${String(date.getMinutes()).padStart(2, "0")}</span><span>分</span></div>`;
 }
 
 function escapeHtml(value) {

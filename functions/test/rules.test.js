@@ -32,6 +32,12 @@ test("Firestore rules enforce attendance ownership and server-only writes", { sk
         managerId: "manager-a",
         status: "pending"
       });
+      await setDoc(doc(firestore, "overtimeRequests/request-a"), {
+        userId: "employee-a",
+        department: "工程",
+        managerId: "manager-a",
+        status: "approved"
+      });
     });
     const { doc, getDoc, setDoc } = require("firebase/firestore");
     const employeeDb = testEnv.authenticatedContext("employee-a").firestore();
@@ -42,6 +48,8 @@ test("Firestore rules enforce attendance ownership and server-only writes", { sk
     await assertFails(getDoc(doc(testEnv.authenticatedContext("manager-b").firestore(), "attendance/record-a")));
     await assertSucceeds(getDoc(doc(testEnv.authenticatedContext("manager-a").firestore(), "leaveRequests/request-a")));
     await assertFails(getDoc(doc(testEnv.authenticatedContext("manager-b").firestore(), "leaveRequests/request-a")));
+    await assertSucceeds(getDoc(doc(testEnv.authenticatedContext("manager-a").firestore(), "overtimeRequests/request-a")));
+    await assertFails(getDoc(doc(testEnv.authenticatedContext("manager-b").firestore(), "overtimeRequests/request-a")));
     assert.ok(true);
   } finally {
     await testEnv.cleanup();

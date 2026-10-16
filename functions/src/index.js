@@ -45,6 +45,7 @@ exports.updateEmployee = callable(adminHandlers.updateEmployee);
 exports.reviewHrRequest = callable(adminHandlers.reviewHrRequest);
 exports.recalculateOvertimeRequest = callable(adminHandlers.recalculateOvertimeRequest);
 exports.voidApprovedLeave = callable(adminHandlers.voidApprovedLeave);
+exports.voidApprovedOvertime = callable(adminHandlers.voidApprovedOvertime);
 exports.saveWorkSettings = callable(adminHandlers.saveWorkSettings);
 exports.getAnnualCalendar = callable(adminHandlers.getAnnualCalendar);
 exports.saveAnnualCalendar = callable(adminHandlers.saveAnnualCalendar);

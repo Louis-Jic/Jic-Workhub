@@ -2197,7 +2197,7 @@ async function renderRequests(collectionName) {
       ${requestSummaryCard("待審核", statusCounts.pending || 0, "pending")}
       ${requestSummaryCard("已核准", statusCounts.approved || 0, "approved")}
       ${requestSummaryCard("已駁回", statusCounts.rejected || 0, "rejected")}
-      ${isLeave ? requestSummaryCard("已無效", statusCounts.voided || 0, "voided") : requestSummaryCard("全部案件", requests.length, "all")}
+      ${requestSummaryCard("已無效", statusCounts.voided || 0, "voided")}
     </div>
     <div class="panel p-3 request-review-panel">
       <div class="request-toolbar mb-3">
@@ -2212,7 +2212,7 @@ async function renderRequests(collectionName) {
             <option value="pending">待審核</option>
             <option value="approved">已核准</option>
             <option value="rejected">已駁回</option>
-            ${isLeave ? '<option value="voided">已無效</option>' : ""}
+            <option value="voided">已無效</option>
           </select>
           <label class="visually-hidden" for="requestMonthFilter">月份篩選</label>
           <select class="form-select form-select-sm" id="requestMonthFilter">
@@ -2255,16 +2255,21 @@ async function renderRequests(collectionName) {
             workSettings.lunchEnd || "13:00"
           );
           const hoursMismatch = !isLeave && Math.abs(calculatedHours - Number(row.hours)) > 0.001;
-          const primaryAction = row.status === "pending"
-            ? `<div class="btn-group btn-group-sm"><button class="btn btn-success" data-approve>核准</button><button class="btn btn-outline-danger" data-reject>駁回</button></div>`
-            : isLeave && row.status === "approved" && adminProfile.role === "admin"
-              ? `<button class="btn btn-sm btn-outline-danger" data-void-leave="${escapeHtml(row.id)}">無效</button>`
-              : hoursMismatch && row.status === "approved"
-                ? `<button class="btn btn-sm btn-outline-primary" data-recalculate-overtime="${escapeHtml(row.id)}">修正為 ${calculatedHours} 小時</button>`
-                : "";
+          const primaryActions = [];
+          if (row.status === "pending") {
+            primaryActions.push(`<div class="btn-group btn-group-sm"><button class="btn btn-success" data-approve>核准</button><button class="btn btn-outline-danger" data-reject>駁回</button></div>`);
+          } else if (row.status === "approved") {
+            if (!isLeave && hoursMismatch) {
+              primaryActions.push(`<button class="btn btn-sm btn-outline-primary" data-recalculate-overtime="${escapeHtml(row.id)}">修正為 ${calculatedHours} 小時</button>`);
+            }
+            if (adminProfile.role === "admin") {
+              primaryActions.push(`<button class="btn btn-sm btn-outline-danger" data-void-${isLeave ? "leave" : "overtime"}="${escapeHtml(row.id)}">無效</button>`);
+            }
+          }
+          const primaryAction = primaryActions.join("");
           const printAction = isLeave
             ? `<a class="btn btn-sm btn-outline-secondary" href="leave-print.html?id=${encodeURIComponent(row.id)}" target="_blank" rel="noopener">列印</a>`
-            : "";
+            : `<a class="btn btn-sm btn-outline-secondary" href="overtime-print.html?id=${encodeURIComponent(row.id)}" target="_blank" rel="noopener">列印</a>`;
           const searchText = [row.userName, row.department, type, row.proxyUserName, row.location, row.reason]
             .filter(Boolean).join(" ").toLocaleLowerCase("zh-TW");
           return `<tr class="request-row ${row.status === "pending" ? "request-row-pending" : ""}" data-request-row data-request-status="${escapeHtml(row.status || "")}" data-request-month="${dateKeyFromTimestamp(row.startTime).slice(0, 7)}" data-request-search="${escapeHtml(searchText)}" data-request-start="${toMillis(row.startTime)}" data-request-created="${toMillis(row.createdAt)}" data-id="${escapeHtml(row.id)}" data-user-id="${escapeHtml(row.userId || "")}" data-hours="${calculatedHours}" data-kind="${escapeHtml(row.leaveType || "")}" data-comp="${row.convertToCompTime ? "1" : "0"}">
@@ -2302,6 +2307,28 @@ async function renderRequests(collectionName) {
             </div>
           </form>
         </div>
+      </div>` : ""}
+    ${!isLeave && adminProfile.role === "admin" ? `
+      <div class="modal fade" id="voidOvertimeModal" tabindex="-1" aria-labelledby="voidOvertimeModalLabel" aria-hidden="true">
+        <div class="modal-dialog modal-dialog-centered">
+          <form class="modal-content" id="voidOvertimeForm">
+            <div class="modal-header">
+              <h2 class="modal-title fs-5" id="voidOvertimeModalLabel">將已核准加班單設為無效</h2>
+              <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="關閉"></button>
+            </div>
+            <div class="modal-body">
+              <input type="hidden" id="voidOvertimeRequestId">
+              <div class="alert alert-warning py-2" id="voidOvertimeSummary"></div>
+              <label class="form-label" for="voidOvertimeReason">無效原因</label>
+              <textarea class="form-control" id="voidOvertimeReason" rows="3" maxlength="300" required placeholder="例如：員工取消原定加班"></textarea>
+              <div class="form-text">若已核發補休，確認後會扣回本張加班單的時數；補休餘額不足時無法設為無效。</div>
+            </div>
+            <div class="modal-footer">
+              <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">取消</button>
+              <button type="submit" class="btn btn-danger" data-confirm-void-overtime>確認設為無效</button>
+            </div>
+          </form>
+        </div>
       </div>` : ""}`;
 
   bindRequestFilters();
@@ -2331,6 +2358,7 @@ async function renderRequests(collectionName) {
     });
   });
   if (isLeave && adminProfile.role === "admin") bindVoidLeaveActions(requests);
+  if (!isLeave && adminProfile.role === "admin") bindVoidOvertimeActions(requests);
 }
 
 function requestStatusRank(status) {
@@ -2471,6 +2499,57 @@ function bindVoidLeaveActions(requests) {
 async function voidApprovedLeave(requestId, reason) {
   if (adminProfile.role !== "admin") throw new Error("只有管理員可以將假單設為無效。");
   return callSecureFunction("voidApprovedLeave", { requestId, reason });
+}
+
+function bindVoidOvertimeActions(requests) {
+  const modalElement = qs("#voidOvertimeModal");
+  const form = qs("#voidOvertimeForm");
+  const modal = bootstrap.Modal.getOrCreateInstance(modalElement);
+
+  content.querySelectorAll("[data-void-overtime]").forEach((button) => {
+    button.addEventListener("click", () => {
+      const request = requests.find((item) => item.id === button.dataset.voidOvertime);
+      if (!request) return;
+      qs("#voidOvertimeRequestId").value = request.id;
+      qs("#voidOvertimeSummary").textContent = `${request.userName || "員工"}｜${request.convertToCompTime ? "加班轉補休" : "加班費"}｜${fmtDateTime(request.startTime)} 至 ${fmtDateTime(request.endTime)}｜${request.hours || 0} 小時`;
+      qs("#voidOvertimeReason").value = "";
+      modal.show();
+    });
+  });
+
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const requestId = qs("#voidOvertimeRequestId").value;
+    const reason = qs("#voidOvertimeReason").value.trim();
+    const submitButton = qs("[data-confirm-void-overtime]", form);
+    if (!reason) {
+      showToast("請填寫無效原因。", "warning");
+      qs("#voidOvertimeReason").focus();
+      return;
+    }
+
+    submitButton.disabled = true;
+    let result;
+    try {
+      result = await voidApprovedOvertime(requestId, reason);
+    } catch (error) {
+      showToast(`無法將加班單設為無效：${error.message}`, "danger");
+      submitButton.disabled = false;
+      return;
+    }
+
+    modal.hide();
+    const adjustmentText = result.reversedCompTimeHours
+      ? `，已扣回補休 ${result.reversedCompTimeHours} 小時`
+      : "";
+    showToast(`加班單已設為無效${adjustmentText}`, "success");
+    await renderRequests("overtimeRequests");
+  });
+}
+
+async function voidApprovedOvertime(requestId, reason) {
+  if (adminProfile.role !== "admin") throw new Error("只有管理員可以將加班單設為無效。");
+  return callSecureFunction("voidApprovedOvertime", { requestId, reason });
 }
 
 function requestVisibleToReviewer(request, usersById) {

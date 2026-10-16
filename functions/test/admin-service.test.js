@@ -2,6 +2,7 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const { FieldValue } = require("firebase-admin/firestore");
 const { createAdminHandlers } = require("../src/lib/admin-service");
 
 function fakeFirestore(initial) {
@@ -143,6 +144,122 @@ test("approving two-day overtime records sixteen hours and credits compensatory 
   assert.equal(request.status, "approved");
   assert.equal(request.maxOvertimeHoursPerDay, 8);
   assert.ok(db.documents.get("users/u1").compensatoryLeaveHours);
+});
+
+test("admin voids approved overtime and reverses its stored compensatory hours exactly once", async () => {
+  const db = fakeFirestore({
+    "overtimeRequests/ot1": {
+      userId: "u1", department: "IT", status: "approved",
+      hours: 12, convertToCompTime: true
+    },
+    "users/u1": { name: "員工", department: "IT", compensatoryLeaveHours: 16 }
+  });
+  const handlers = handlersFor(db, { daily: [], guard: [] });
+
+  const result = await handlers.voidApprovedOvertime({
+    auth: { uid: "actor" },
+    data: { requestId: "ot1", reason: "原加班紀錄輸入錯誤" }
+  });
+
+  assert.deepEqual(result, { reversedCompTimeHours: 12, convertToCompTime: true });
+  const overtime = db.documents.get("overtimeRequests/ot1");
+  assert.equal(overtime.status, "voided");
+  assert.equal(overtime.voidReason, "原加班紀錄輸入錯誤");
+  assert.equal(overtime.voidedBy, "actor");
+  assert.equal(overtime.reversedCompTimeHours, 12);
+  assert.ok(db.documents.get("users/u1").compensatoryLeaveHours.isEqual(FieldValue.increment(-12)));
+  const auditRows = [...db.documents.entries()].filter(([path]) => path.startsWith("auditEvents/"));
+  assert.equal(auditRows.length, 1);
+  assert.equal(auditRows[0][1].action, "overtime_request.voided");
+  assert.equal(auditRows[0][1].targetUserId, "u1");
+  assert.equal(auditRows[0][1].details.reversedCompTimeHours, 12);
+
+  await assert.rejects(() => handlers.voidApprovedOvertime({
+    auth: { uid: "actor" },
+    data: { requestId: "ot1", reason: "再次設為無效" }
+  }), /已不是已核准狀態/);
+  assert.equal([...db.documents.keys()].filter((path) => path.startsWith("auditEvents/")).length, 1);
+});
+
+test("voiding overtime without compensatory leave does not change the employee balance", async () => {
+  const db = fakeFirestore({
+    "overtimeRequests/ot2": {
+      userId: "u1", department: "IT", status: "approved",
+      hours: 7, convertToCompTime: false
+    },
+    "users/u1": { name: "員工", department: "IT", compensatoryLeaveHours: 3 }
+  });
+  const handlers = handlersFor(db, { daily: [], guard: [] });
+
+  const result = await handlers.voidApprovedOvertime({
+    auth: { uid: "actor" },
+    data: { requestId: "ot2", reason: "取消加班費申請" }
+  });
+
+  assert.deepEqual(result, { reversedCompTimeHours: 0, convertToCompTime: false });
+  assert.equal(db.documents.get("overtimeRequests/ot2").status, "voided");
+  assert.equal(db.documents.get("users/u1").compensatoryLeaveHours, 3);
+});
+
+test("voiding overtime rejects spent compensatory hours without changing the request", async () => {
+  const db = fakeFirestore({
+    "overtimeRequests/ot3": {
+      userId: "u1", department: "IT", status: "approved",
+      hours: 8, convertToCompTime: true
+    },
+    "users/u1": { name: "員工", department: "IT", compensatoryLeaveHours: 4 }
+  });
+  const handlers = handlersFor(db, { daily: [], guard: [] });
+
+  await assert.rejects(() => handlers.voidApprovedOvertime({
+    auth: { uid: "actor" },
+    data: { requestId: "ot3", reason: "取消此張加班單" }
+  }), (error) => error.code === "failed-precondition" && /補休餘額不足/.test(error.message));
+  assert.equal(db.documents.get("overtimeRequests/ot3").status, "approved");
+  assert.equal(db.documents.get("users/u1").compensatoryLeaveHours, 4);
+  assert.equal([...db.documents.keys()].filter((path) => path.startsWith("auditEvents/")).length, 0);
+});
+
+test("only admins can void approved overtime with a nonempty reason", async () => {
+  const db = fakeFirestore({
+    "overtimeRequests/ot4": {
+      userId: "u1", department: "IT", status: "approved",
+      hours: 8, convertToCompTime: true
+    },
+    "users/u1": { name: "員工", department: "IT", compensatoryLeaveHours: 8 }
+  });
+  const adminHandlers = handlersFor(db, { daily: [], guard: [] });
+  const managerHandlers = handlersFor(db, { daily: [], guard: [] }, "manager");
+
+  await assert.rejects(() => managerHandlers.voidApprovedOvertime({
+    auth: { uid: "actor" },
+    data: { requestId: "ot4", reason: "取消此張加班單" }
+  }), /只有管理員/);
+  await assert.rejects(() => adminHandlers.voidApprovedOvertime({
+    auth: { uid: "actor" },
+    data: { requestId: "ot4", reason: "  " }
+  }), /無效原因都是必填/);
+  assert.equal(db.documents.get("overtimeRequests/ot4").status, "approved");
+  assert.equal([...db.documents.keys()].filter((path) => path.startsWith("auditEvents/")).length, 0);
+});
+
+test("pending overtime cannot be voided", async () => {
+  const db = fakeFirestore({
+    "overtimeRequests/ot5": {
+      userId: "u1", department: "IT", status: "pending",
+      hours: 8, convertToCompTime: true
+    },
+    "users/u1": { name: "員工", department: "IT", compensatoryLeaveHours: 8 }
+  });
+  const handlers = handlersFor(db, { daily: [], guard: [] });
+
+  await assert.rejects(() => handlers.voidApprovedOvertime({
+    auth: { uid: "actor" },
+    data: { requestId: "ot5", reason: "取消待審加班單" }
+  }), /已不是已核准狀態/);
+  assert.equal(db.documents.get("overtimeRequests/ot5").status, "pending");
+  assert.equal(db.documents.get("users/u1").compensatoryLeaveHours, 8);
+  assert.equal([...db.documents.keys()].filter((path) => path.startsWith("auditEvents/")).length, 0);
 });
 
 test("admin can create, update and delete a company event", async () => {

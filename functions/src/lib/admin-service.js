@@ -413,6 +413,77 @@ function createAdminHandlers({
     return result;
   }
 
+  async function voidApprovedOvertime(request) {
+    const admin = await profileFor(request.auth.uid);
+    requireAdmin(admin);
+    const requestId = cleanText(request.data?.requestId, 128);
+    const reason = cleanText(request.data?.reason, 1000);
+    if (!requestId || requestId.includes("/") || !reason) {
+      throw new HttpsError("invalid-argument", "加班單與無效原因都是必填，且加班單編號不可包含斜線。");
+    }
+
+    const requestRef = db.doc(`overtimeRequests/${requestId}`);
+    const auditRef = db.collection("auditEvents").doc();
+    let result;
+    await db.runTransaction(async (transaction) => {
+      const requestSnap = await transaction.get(requestRef);
+      if (!requestSnap.exists) throw new HttpsError("not-found", "找不到這張加班單。");
+      const overtime = requestSnap.data();
+      if (overtime.status !== "approved") {
+        throw new HttpsError("failed-precondition", "這張加班單已不是已核准狀態。");
+      }
+      const userRef = db.doc(`users/${overtime.userId}`);
+      const userSnap = await transaction.get(userRef);
+      if (!userSnap.exists) throw new HttpsError("not-found", "找不到員工資料。");
+
+      const approvedHours = finiteNumber(overtime.hours, "已核准加班時數", 0.01, 24 * 31);
+      const reversedCompTimeHours = overtime.convertToCompTime === true ? approvedHours : 0;
+      if (reversedCompTimeHours) {
+        const balance = Number(userSnap.data().compensatoryLeaveHours || 0);
+        if (!Number.isFinite(balance) || balance < reversedCompTimeHours) {
+          throw new HttpsError("failed-precondition", "員工補休餘額不足，請先處理已使用的補休，才能將加班單設為無效。");
+        }
+      }
+
+      const employee = { id: userSnap.id, ...userSnap.data() };
+      const details = {
+        targetUserId: employee.id,
+        department: employee.department || "",
+        requestId,
+        reason,
+        approvedHours,
+        reversedCompTimeHours,
+        convertToCompTime: overtime.convertToCompTime === true
+      };
+      transaction.update(requestRef, {
+        status: "voided",
+        voidReason: reason,
+        voidedBy: admin.id,
+        voidedByName: admin.name || admin.email || "",
+        voidedAt: FieldValue.serverTimestamp(),
+        reversedCompTimeHours,
+        updatedAt: FieldValue.serverTimestamp()
+      });
+      if (reversedCompTimeHours) {
+        transaction.update(userRef, {
+          compensatoryLeaveHours: FieldValue.increment(-reversedCompTimeHours),
+          updatedAt: FieldValue.serverTimestamp()
+        });
+      }
+      transaction.create(auditRef, {
+        action: "overtime_request.voided",
+        actorId: admin.id,
+        actorName: admin.name || admin.email || "",
+        department: details.department || admin.department || "",
+        targetUserId: employee.id,
+        details,
+        createdAt: FieldValue.serverTimestamp()
+      });
+      result = { reversedCompTimeHours, convertToCompTime: details.convertToCompTime };
+    });
+    return result;
+  }
+
   async function deleteAttendanceRecord(request) {
     const admin = await profileFor(request.auth.uid);
     requireAdmin(admin);
@@ -770,6 +841,7 @@ function createAdminHandlers({
     reviewHrRequest,
     recalculateOvertimeRequest,
     voidApprovedLeave,
+    voidApprovedOvertime,
     saveWorkSettings,
     getAnnualCalendar,
     saveAnnualCalendar,
