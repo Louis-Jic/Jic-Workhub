@@ -52,3 +52,23 @@ test("六個管理頁面共用 JIC 分頁圖示", () => {
     assert.ok(links[0].includes('href="../assets/favicons/login.png"'));
   }
 });
+
+test("所有頁面提供同一個正方形、不透明的 JIC iPhone 主畫面圖示", () => {
+  const entries = [
+    ...["index", "login", ...pages].map((page) => `${page}.html`),
+    ...[...adminPages, "leave-print", "overtime-print"].map((page) => `admin/${page}.html`)
+  ];
+  for (const entry of entries) {
+    const html = fs.readFileSync(new URL(`../${entry}`, import.meta.url), "utf8");
+    const links = html.match(/<link\b[^>]*\brel="apple-touch-icon"[^>]*>/g) ?? [];
+    assert.equal(links.length, 1, `${entry} 應指定一個主畫面圖示`);
+    assert.match(links[0], /\bsizes="180x180"/);
+    const prefix = entry.startsWith("admin/") ? "../" : "";
+    assert.ok(links[0].includes(`href="${prefix}assets/touch-icons/jic-180.png"`), `${entry} 應使用正確的相對路徑`);
+  }
+  const png = fs.readFileSync(new URL("../assets/touch-icons/jic-180.png", import.meta.url));
+  assert.equal(png.subarray(0, 8).toString("hex"), "89504e470d0a1a0a");
+  assert.equal(png.readUInt32BE(16), 180);
+  assert.equal(png.readUInt32BE(20), 180);
+  assert.equal(png[25], 2, "主畫面圖示應為不透明 RGB PNG");
+});
