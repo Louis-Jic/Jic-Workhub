@@ -26,7 +26,7 @@ try {
   if (!requestSnap.exists()) {
     throw new Error("找不到這張加班單，資料可能已不存在或您沒有查看權限。");
   }
-  const request = { id: requestSnap.id, ...requestSnap.data() };
+  const request = { ...requestSnap.data(), id: requestSnap.id };
   printHost.innerHTML = overtimePrintFormHtml(request);
   document.title = `加班申請單 - ${request.userName || request.id}`;
   printHost.hidden = false;

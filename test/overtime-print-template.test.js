@@ -47,6 +47,27 @@ test("已無效的加班單清楚顯示並跳脫無效原因", () => {
   assert.doesNotMatch(html, /<script>/);
 });
 
+test("加班列印單保留完整原始單號，無效與員工列印使用相同單號", () => {
+  const request = { ...approvedRequest, id: "local-Overtime-Original-ID-20261207" };
+  const documentId = '<div class="document-id">單號：local-Overtime-Original-ID-20261207</div>';
+
+  assert.ok(overtimePrintFormHtml(request).includes(documentId));
+  assert.ok(overtimePrintDocumentHtml(request).includes(documentId));
+  assert.ok(overtimePrintFormHtml({ ...request, status: "voided" }).includes(documentId));
+  assert.ok(overtimePrintFormHtml(request, { requestId: "other-id" }).includes(documentId));
+});
+
+test("加班單號支援後備值並跳脫 HTML，沒有編號時不產生假單號", () => {
+  const withoutId = { ...approvedRequest, id: "" };
+  const fallback = overtimePrintFormHtml(withoutId, { requestId: "fallback-id" });
+  const escaped = overtimePrintFormHtml({ ...approvedRequest, id: '<img src=x> & "原單"' });
+
+  assert.match(fallback, /單號：fallback-id<\/div>/);
+  assert.match(overtimePrintFormHtml(withoutId), /單號：-<\/div>/);
+  assert.match(escaped, /單號：&lt;img src=x&gt; &amp; &quot;原單&quot;<\/div>/);
+  assert.doesNotMatch(escaped, /<img/);
+});
+
 test("員工與管理端共用範本，管理端列印頁限主管／管理員讀取單筆資料", () => {
   const employeeJs = readFileSync(new URL("../js/overtime.js", import.meta.url), "utf8");
   const adminHtml = readFileSync(new URL("../admin/overtime-print.html", import.meta.url), "utf8");

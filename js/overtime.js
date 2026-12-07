@@ -103,7 +103,7 @@ async function render() {
       where("userId", "==", profile.id)
     ));
     const rows = snap.docs
-      .map((item) => ({ id: item.id, ...item.data() }))
+      .map((item) => ({ ...item.data(), id: item.id }))
       .sort((a, b) => toMillis(b.createdAt) - toMillis(a.createdAt));
 
     qs("#rows").innerHTML = rows.length

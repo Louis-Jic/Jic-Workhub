@@ -4,7 +4,8 @@ export const overtimePrintStyles = `
   .overtime-print-sheet { width: 186mm; margin: 0 auto; page-break-inside: avoid; color: #000; font-family: "DFKai-SB", "標楷體", "Microsoft JhengHei", serif; background: #fff; }
   .overtime-print-sheet .form-copy { min-height: 131mm; padding-top: 3mm; }
   .overtime-print-sheet .company { text-align: center; font-size: 17pt; letter-spacing: .42em; padding-left: .42em; margin-bottom: 3mm; }
-  .overtime-print-sheet .title { text-align: center; font-size: 20pt; font-weight: 700; letter-spacing: .32em; padding: 0 0 2.5mm .32em; margin-bottom: 5mm; border-bottom: 3px double #000; }
+  .overtime-print-sheet .title { text-align: center; font-size: 20pt; font-weight: 700; letter-spacing: .32em; padding: 0 0 2.5mm .32em; margin-bottom: 1.5mm; border-bottom: 3px double #000; }
+  .overtime-print-sheet .document-id { min-height: 3.5mm; margin-bottom: 1.5mm; text-align: right; font: 8.5pt "Microsoft JhengHei", sans-serif; letter-spacing: .04em; overflow-wrap: anywhere; }
   .overtime-print-sheet table { width: 100%; border-collapse: collapse; table-layout: fixed; font-size: 11.5pt; line-height: 1.35; border: 2px solid #000; }
   .overtime-print-sheet td { border: 1px solid #000; height: 11.5mm; padding: 1.7mm 2.2mm; vertical-align: middle; overflow-wrap: anywhere; }
   .overtime-print-sheet .label { text-align: center; font-weight: 700; white-space: nowrap; }
@@ -33,6 +34,7 @@ export function overtimePrintFormHtml(row, options = {}) {
   const totalMinutes = Math.round(storedOvertimeHours(row.hours) * 60);
   const hours = Math.floor(totalMinutes / 60);
   const minutes = totalMinutes % 60;
+  const requestId = row.id || options.requestId || "-";
   const userName = row.userName || options.fallbackName || "";
   const department = row.department || options.fallbackDepartment || "";
   return `<div class="overtime-print-sheet">
@@ -40,6 +42,7 @@ export function overtimePrintFormHtml(row, options = {}) {
       ${row.status === "voided" ? `<div class="void-banner">已無效<small>原因：${escapeHtml(row.voidReason || "未填寫")}</small></div>` : ""}
       <div class="company">竣貿國際股份有限公司</div>
       <div class="title">加班申請單</div>
+      <div class="document-id">單號：${escapeHtml(requestId)}</div>
       <table aria-label="加班申請單內容">
         <colgroup>
           <col style="width: 12%;">

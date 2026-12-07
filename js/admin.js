@@ -2179,7 +2179,7 @@ async function renderRequests(collectionName) {
   const users = usersSnap.docs.map((item) => ({ id: item.id, ...item.data() }));
   const usersById = Object.fromEntries(users.map((user) => [user.id, user]));
   const requests = snap.docs
-    .map((item) => ({ id: item.id, ...item.data() }))
+    .map((item) => ({ ...item.data(), id: item.id }))
     .filter((item) => requestVisibleToReviewer(item, usersById))
     .sort((a, b) => requestStatusRank(a.status) - requestStatusRank(b.status)
       || toMillis(b.createdAt) - toMillis(a.createdAt));
@@ -2220,7 +2220,7 @@ async function renderRequests(collectionName) {
             ${requestMonths.map((monthKey) => `<option value="${monthKey}">${requestMonthLabel(monthKey)}</option>`).join("")}
           </select>
           <label class="visually-hidden" for="requestSearchInput">搜尋申請</label>
-          <input class="form-control form-control-sm" id="requestSearchInput" type="search" placeholder="搜尋姓名、部門或原因">
+          <input class="form-control form-control-sm" id="requestSearchInput" type="search" placeholder="搜尋單號、姓名、部門或原因">
         </div>
       </div>
       <div class="request-sortbar mb-3" aria-label="案件排序方式">
@@ -2270,7 +2270,7 @@ async function renderRequests(collectionName) {
           const printAction = isLeave
             ? `<a class="btn btn-sm btn-outline-secondary" href="leave-print.html?id=${encodeURIComponent(row.id)}" target="_blank" rel="noopener">列印</a>`
             : `<a class="btn btn-sm btn-outline-secondary" href="overtime-print.html?id=${encodeURIComponent(row.id)}" target="_blank" rel="noopener">列印</a>`;
-          const searchText = [row.userName, row.department, type, row.proxyUserName, row.location, row.reason]
+          const searchText = [row.id, row.userName, row.department, type, row.proxyUserName, row.location, row.reason]
             .filter(Boolean).join(" ").toLocaleLowerCase("zh-TW");
           return `<tr class="request-row ${row.status === "pending" ? "request-row-pending" : ""}" data-request-row data-request-status="${escapeHtml(row.status || "")}" data-request-month="${dateKeyFromTimestamp(row.startTime).slice(0, 7)}" data-request-search="${escapeHtml(searchText)}" data-request-start="${toMillis(row.startTime)}" data-request-created="${toMillis(row.createdAt)}" data-id="${escapeHtml(row.id)}" data-user-id="${escapeHtml(row.userId || "")}" data-hours="${calculatedHours}" data-kind="${escapeHtml(row.leaveType || "")}" data-comp="${row.convertToCompTime ? "1" : "0"}">
             <td data-label="申請人"><strong>${escapeHtml(row.userName || "-")}</strong><br><span class="muted small">${escapeHtml(row.department || "未設定部門")}</span></td>
