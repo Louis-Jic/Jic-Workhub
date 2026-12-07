@@ -23,6 +23,8 @@ import { callSecureFunction } from "./app.js";
 import { acquirePunchLocation } from "./services/geolocation-service.js";
 import { submitPunch } from "./services/attendance-service.js";
 import { findSpecialClosure } from "./work-schedule.js";
+import { explicitCorrectionTime } from "./attendance-exception-time.js";
+import { analyzeAttendanceSequence } from "./attendance-sequence.js";
 
 mountPageShell("出勤打卡", "GPS 簽到簽退與每日工時判定");
 const profile = await requireAuth();
@@ -104,7 +106,7 @@ qs("#pageContent").innerHTML = `
         <div class="attendance-exception-header">
           <div>
             <h2 class="h5 mb-1">未打卡處理</h2>
-            <div class="small muted">填寫實際到達時間與原因後，送交主管審核。</div>
+            <div class="small muted">填寫實際到達或離開時間與原因後，送交主管審核。</div>
           </div>
           <div class="d-flex align-items-center gap-2"><span class="attendance-exception-count" id="exceptionCount">0 筆待處理</span>
             <button class="btn btn-sm btn-outline-secondary" id="exceptionCloseBtn" type="button">收合</button></div>
@@ -217,8 +219,7 @@ async function render() {
   const date = todayKey();
   const approvedLeaves = await loadApprovedLeavesForDate(date);
   const rows = await loadTodayRecords(date);
-  const firstIn = rows.find((item) => item.type === "checkIn");
-  const lastOut = rows.filter((item) => item.type === "checkOut").at(-1);
+  const { firstCheckIn: firstIn, finalCheckOut: lastOut, hasOpenCheckIn } = analyzeAttendanceSequence(rows);
   qs("#rows").innerHTML = rows.length
     ? rows.map((row) => `<tr>
       <td>${fmtDateTime(row.timestamp)}</td>
@@ -232,7 +233,7 @@ async function render() {
   updateShiftSummary(firstIn);
   qs("#todaySummary").innerHTML = `
     <span class="me-3">簽到：${fmtTime(firstIn?.timestamp)}</span>
-    <span>簽退：${fmtTime(lastOut?.timestamp)}</span>`;
+    <span>簽退：${hasOpenCheckIn ? "尚未簽退" : fmtTime(lastOut?.timestamp)}</span>`;
 }
 
 async function loadTodayRecords(date) {
@@ -587,7 +588,8 @@ function employeeExceptionCard(row, index, editable) {
           </label>
           <label>
             <span>${missingType === "checkOut" ? "實際離開時間" : "實際到達時間"}</span>
-            <input class="form-control" type="time" name="requestedTime" value="${escapeHtml(row.requestedTime || scheduledTime)}" required>
+            <input class="form-control" type="time" name="requestedTime" value="${escapeHtml(explicitCorrectionTime(row))}" required>
+            <small class="muted">請填寫實際時間，班別時間僅供參考。</small>
           </label>
           <label class="attendance-exception-reason">
             <span>補充說明</span>
@@ -600,7 +602,7 @@ function employeeExceptionCard(row, index, editable) {
         </div>
       </form>` : `<dl class="attendance-exception-facts">
         <div><dt>填報原因</dt><dd>${escapeHtml(exceptionCategoryLabels[row.reasonCategory] || row.reasonCategory || "未分類")}</dd></div>
-        <div><dt>${missingType === "checkOut" ? "實際離開" : "實際到達"}</dt><dd>${escapeHtml(row.requestedTime || scheduledTime)}</dd></div>
+        <div><dt>${missingType === "checkOut" ? "實際離開" : "實際到達"}</dt><dd>${escapeHtml(explicitCorrectionTime(row) || "尚未填寫")}</dd></div>
         <div><dt>補充說明</dt><dd>${escapeHtml(row.reason || "尚無說明")}</dd></div>
       </dl>`}
     </div>

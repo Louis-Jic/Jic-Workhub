@@ -11,13 +11,62 @@ function recentDates(now, days = 31) {
   });
 }
 
+function attendanceState(rows) {
+  let invalidCount = 0;
+  const ordered = rows.filter((row) => ["checkIn", "checkOut"].includes(row.type)).flatMap((row) => {
+    const timestamp = row.timestamp?.toDate ? row.timestamp.toDate() : new Date(row.timestamp);
+    if (!row.timestamp || Number.isNaN(timestamp.getTime())) {
+      invalidCount += 1;
+      return [];
+    }
+    return [{ ...row, timestamp }];
+  }).sort((a, b) => a.timestamp - b.timestamp || String(a.id || "").localeCompare(String(b.id || "")));
+  const lastPunch = ordered.at(-1) || null;
+  return {
+    ordered,
+    invalidCount,
+    firstIn: ordered.find((row) => row.type === "checkIn") || null,
+    lastPunch,
+    openCheckIn: lastPunch?.type === "checkIn" ? lastPunch : null,
+    lastCompletedOut: [...ordered].reverse().find((row) => row.type === "checkOut") || null
+  };
+}
+
+function validateCorrectionInsertion(rows, { date, time, type, now = new Date() }) {
+  const invalid = (message, code = "failed-precondition") => ({ valid: false, code, message });
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date || "") || !/^([01]\d|2[0-3]):[0-5]\d$/.test(time || "")
+    || !["checkIn", "checkOut"].includes(type)) {
+    return invalid("請填寫有效日期、實際時間及打卡類型。", "invalid-argument");
+  }
+  const timestamp = taipeiDateTime(date, time);
+  if (Number.isNaN(timestamp.getTime()) || todayKeyTaipei(timestamp) !== date || timestamp > now) {
+    return invalid("補登必須使用有效且不晚於現在的實際日期與時間。", "invalid-argument");
+  }
+  const state = attendanceState(rows);
+  if (state.invalidCount) return invalid("當日有無效的打卡時間，請先確認原始紀錄。");
+  if (state.ordered.some((row) => row.timestamp.getTime() === timestamp.getTime())) {
+    return invalid("這個實際時間已有打卡紀錄，不能重複補登。");
+  }
+  const nextIndex = state.ordered.findIndex((row) => row.timestamp > timestamp);
+  const previous = nextIndex === -1 ? state.lastPunch : state.ordered[nextIndex - 1] || null;
+  const next = nextIndex === -1 ? null : state.ordered[nextIndex];
+  if (type === "checkOut" && (previous?.type !== "checkIn" || (next && next.type !== "checkIn"))) {
+    return invalid("實際離開時間必須晚於未配對的簽到，且不能與既有簽退重複。");
+  }
+  if (type === "checkIn" && ((previous && previous.type !== "checkOut") || (next && next.type !== "checkOut"))) {
+    return invalid("實際到達時間必須位於有效的簽到缺口，不能與既有簽到重複。");
+  }
+  return { valid: true, timestamp, previous, next };
+}
+
 function selectMissingAttendanceCandidates({ dates, now, employee, settings, shift, attendance, leaves, leaveCoversShift }) {
   return dates.filter((date) => !isRestDay(date, settings)).flatMap((date) => {
     const dayRows = attendance.filter((row) => row.date === date);
-    const hasCheckIn = dayRows.some((row) => row.type === "checkIn");
-    const hasCheckOut = dayRows.some((row) => row.type === "checkOut");
+    const state = attendanceState(dayRows);
+    if (state.invalidCount) return [];
+    const hasCheckIn = Boolean(state.firstIn);
     const workEnd = effectiveWorkEnd(date, shift, settings);
-    if (hasCheckIn && !hasCheckOut) {
+    if (state.openCheckIn) {
       const dueAt = new Date(taipeiDateTime(date, workEnd).getTime() + Number(settings.punchWindowMinutes || 13) * 60000);
       return now >= dueAt ? [{ date, missingType: "checkOut", shiftName: shift.name, workStart: shift.workStart, workEnd }] : [];
     }
@@ -29,8 +78,10 @@ function selectMissingAttendanceCandidates({ dates, now, employee, settings, shi
 }
 
 function validCheckoutCorrectionTime(rows, date, time) {
-  const latestCheckIn = [...rows].reverse().find((row) => row.type === "checkIn");
-  return Boolean(latestCheckIn && taipeiDateTime(date, time) > latestCheckIn.timestamp);
+  const state = attendanceState(rows);
+  const validation = validateCorrectionInsertion(rows, { date, time, type: "checkOut" });
+  return Boolean(state.openCheckIn && validation.valid
+    && validation.previous?.timestamp.getTime() === state.openCheckIn.timestamp.getTime());
 }
 
-module.exports = { recentDates, selectMissingAttendanceCandidates, validCheckoutCorrectionTime };
+module.exports = { attendanceState, recentDates, selectMissingAttendanceCandidates, validateCorrectionInsertion, validCheckoutCorrectionTime };

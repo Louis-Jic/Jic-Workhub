@@ -11,6 +11,7 @@ import {
   refreshAdminPendingBadges,
   showToast
 } from "./app.js";
+import { explicitCorrectionTime } from "./attendance-exception-time.js";
 
 const statusLabels = {
   pending_employee_reason: "待員工填原因",
@@ -153,8 +154,7 @@ async function renderAttendanceSecurity(profile, content) {
 function caseHtml(row, profile, isOpen = false) {
   const pendingReview = row.status === "pending_manager_review";
   const missingType = row.missingType === "checkOut" ? "checkOut" : "checkIn";
-  const correctionTime = row.requestedTime || timeMentionedInReason(row.reason)
-    || (missingType === "checkOut" ? row.workEnd || "18:00" : row.workStart || "09:00");
+  const correctionTime = explicitCorrectionTime(row);
   const group = pendingReview || row.status === "needs_more_info" ? "attention" : "completed";
   const searchableText = [
     row.date, row.userName, row.userId, row.department, row.shiftName, row.workStart,
@@ -183,7 +183,7 @@ function caseHtml(row, profile, isOpen = false) {
         ${row.reviewNote ? `<div><span>審核備註</span><strong>${escapeHtml(row.reviewNote)}</strong></div>` : ""}
       </div>
     ${pendingReview ? `<div class="row g-2 mt-1">
-      <div class="col-md-2"><input class="form-control form-control-sm" type="time" data-correction-time value="${escapeHtml(correctionTime)}" aria-label="補登${missingType === "checkOut" ? "簽退" : "簽到"}時間"></div>
+      <div class="col-md-2"><input class="form-control form-control-sm" type="time" data-correction-time value="${escapeHtml(correctionTime)}" aria-label="補登${missingType === "checkOut" ? "簽退" : "簽到"}實際時間" required><small class="muted">確認實際時間後再核准</small></div>
       <div class="col-md-5"><input class="form-control form-control-sm" data-review-note placeholder="審核備註或要求補充內容"></div>
       <div class="col-md-5 d-flex gap-1 flex-wrap">
         <button class="btn btn-sm btn-success" data-review-decision="approved">核准並補${missingType === "checkOut" ? "簽退" : "簽到"}</button>
@@ -274,7 +274,7 @@ function manualCorrectionHtml(row) {
   return `<details class="mt-2"><summary class="small text-primary">管理員補登打卡</summary>
     <form class="row g-2 mt-1" data-manual-form>
       <div class="col-md-2"><select class="form-select form-select-sm" name="type"><option value="checkIn"${missingType === "checkIn" ? " selected" : ""}>補簽到</option><option value="checkOut"${missingType === "checkOut" ? " selected" : ""}>補簽退</option></select></div>
-      <div class="col-md-2"><input class="form-control form-control-sm" type="time" name="time" value="${escapeHtml(missingType === "checkOut" ? row.workEnd || "18:00" : row.workStart || "09:00")}" required></div>
+      <div class="col-md-2"><input class="form-control form-control-sm" type="time" name="time" value="${escapeHtml(explicitCorrectionTime(row))}" aria-label="實際補登時間" required></div>
       <div class="col-md-6"><input class="form-control form-control-sm" name="reason" placeholder="補登原因（必填）" required></div>
       <input type="hidden" name="userId" value="${escapeHtml(row.userId)}"><input type="hidden" name="date" value="${escapeHtml(row.date)}">
       <div class="col-md-2 d-grid"><button class="btn btn-sm btn-outline-primary">建立補登</button></div>
@@ -282,15 +282,12 @@ function manualCorrectionHtml(row) {
   </details>`;
 }
 
-function timeMentionedInReason(reason) {
-  const match = String(reason || "").match(/(?:^|\D)([01]?\d|2[0-3])[:：]([0-5]\d)(?:\D|$)/);
-  return match ? `${String(match[1]).padStart(2, "0")}:${match[2]}` : "";
-}
-
 function bindCaseReviews(host, profile) {
   host.querySelectorAll("[data-review-decision]").forEach((button) => {
     button.addEventListener("click", async () => {
       const card = button.closest("[data-review-case]");
+      const timeInput = card.querySelector("[data-correction-time]");
+      if (button.dataset.reviewDecision === "approved" && !timeInput?.reportValidity()) return;
       const buttons = card.querySelectorAll("[data-review-decision]");
       buttons.forEach((item) => { item.disabled = true; });
       try {
@@ -314,6 +311,9 @@ function bindCaseReviews(host, profile) {
     button.addEventListener("click", async () => {
       const card = button.closest("[data-review-case]");
       const repair = button.closest("[data-approved-repair]");
+      const timeInput = repair.querySelector("input[type=time]");
+      timeInput.required = true;
+      if (!timeInput.reportValidity()) return;
       button.disabled = true;
       try {
         await callSecureFunction("reviewException", {
@@ -332,6 +332,7 @@ function bindCaseReviews(host, profile) {
     });
   });
   host.querySelectorAll("[data-manual-form]").forEach((form) => {
+    form.elements.type.addEventListener("change", () => { form.elements.time.value = ""; });
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
       const button = form.querySelector("button");

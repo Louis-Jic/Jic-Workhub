@@ -5,7 +5,7 @@ const { getFirestore, FieldValue, Timestamp } = require("firebase-admin/firestor
 const { HttpsError } = require("firebase-functions/v2/https");
 const { createSecurityRuntime } = require("./lib/security-runtime");
 const { createAdminHandlers } = require("./lib/admin-service");
-const { recentDates, selectMissingAttendanceCandidates, validCheckoutCorrectionTime } = require("./lib/missing-attendance");
+const { attendanceState, recentDates, selectMissingAttendanceCandidates, validateCorrectionInsertion, validCheckoutCorrectionTime } = require("./lib/missing-attendance");
 const {
   canPunchOutsideWindow,
   calculateWorkHours,
@@ -221,11 +221,45 @@ function assertPunchWindow(now, date, shift, settings) {
   if (now < openAt || now > closeAt) throw new HttpsError("failed-precondition", "目前不在允許的打卡時段內。");
 }
 
-async function recordsForDate(userId, date) {
-  const snap = await db.collection("attendance")
-    .where("userId", "==", userId).where("date", "==", date).get();
-  return snap.docs.map((item) => ({ id: item.id, ...item.data(), timestamp: timestampDate(item.data().timestamp) }))
+function recordsQuery(userId, date) {
+  return db.collection("attendance").where("userId", "==", userId).where("date", "==", date);
+}
+
+function attendanceRows(snap) {
+  return snap.docs.map((item) => ({ ...item.data(), id: item.id, timestamp: timestampDate(item.data().timestamp) }))
     .sort((a, b) => a.timestamp - b.timestamp);
+}
+
+async function recordsForDate(userId, date) {
+  return attendanceRows(await recordsQuery(userId, date).get());
+}
+
+function assertCorrectionInsertion(rows, date, time, type, now = new Date()) {
+  const validation = validateCorrectionInsertion(rows, { date, time, type, now });
+  if (!validation.valid) throw new HttpsError(validation.code, validation.message);
+  return validation;
+}
+
+function writePunchGuard(transaction, guardRef, userId, date, rows) {
+  const last = attendanceState(rows).lastPunch;
+  if (last) transaction.set(guardRef, { userId, date, lastType: last.type, updatedAt: FieldValue.serverTimestamp() });
+}
+
+function correctionBelongsToCase(row, employeeId, date, type, caseId) {
+  return row && row.userId === employeeId && row.date === date && row.type === type
+    && row.manualCorrection === true && row.exceptionId === caseId;
+}
+
+function transactionAudit(transaction, ref, action, actor, details) {
+  transaction.create(ref, {
+    action,
+    actorId: actor.id,
+    actorName: actor.name || actor.email || "",
+    department: details.department || actor.department || "",
+    targetUserId: details.targetUserId || "",
+    details,
+    createdAt: FieldValue.serverTimestamp()
+  });
 }
 
 function validatePunchSequence(type, rows) {
@@ -294,10 +328,11 @@ async function rebuildAttendanceDaily(employee, date, settings) {
     recordsForDate(employee.id, date),
     approvedLeavesForDate(employee.id, date)
   ]);
-  const firstIn = rows.find((row) => row.type === "checkIn");
-  const lastOut = [...rows].reverse().find((row) => row.type === "checkOut");
+  const state = attendanceState(rows);
+  const firstIn = state.firstIn;
+  const lastOut = state.openCheckIn ? null : state.lastCompletedOut;
   const shift = normalizedShift(employee, settings);
-  const hours = calculateWorkHours(rows, date, settings);
+  const hours = calculateWorkHours(state.ordered, date, settings);
   const expectedHours = scheduledHours(date, shift, settings);
   const creditedLeaveHours = Number((leaveCoverageMinutes(
     taipeiDateTime(date, shift.workStart),
@@ -307,8 +342,8 @@ async function rebuildAttendanceDaily(employee, date, settings) {
     settings
   ) / 60).toFixed(2));
   let status = "incomplete";
-  if (!firstIn && !lastOut) status = "missing";
-  else if (firstIn && lastOut) {
+  if (!state.ordered.length && !state.invalidCount) status = "missing";
+  else if (!state.invalidCount && firstIn && lastOut) {
     const checkInStatus = resolveStatusWithLeaves("checkIn", firstIn.timestamp, date, shift, settings, approvedLeaves);
     const checkOutStatus = resolveStatusWithLeaves("checkOut", lastOut.timestamp, date, shift, settings, approvedLeaves);
     status = checkInStatus === "late" ? "late"
@@ -397,6 +432,8 @@ exports.punch = callable(async function punch(request) {
   const guardRef = db.doc(`punchGuards/${date}_${employee.id}`);
   await db.runTransaction(async (transaction) => {
     const guard = await transaction.get(guardRef);
+    const currentRows = attendanceRows(await transaction.get(recordsQuery(employee.id, date)));
+    validatePunchSequence(type, currentRows);
     if (guard.exists && guard.data().lastType === type
       && Date.now() - timestampDate(guard.data().updatedAt).getTime() < 60_000) {
       throw new HttpsError("already-exists", "重複打卡已被阻擋。");
@@ -448,7 +485,7 @@ exports.submitExceptionReason = callable(async function submitExceptionReason(re
   if (employee.isActive === false || employee.attendanceRequired === false) {
     throw new HttpsError("failed-precondition", "此帳號目前不適用未打卡申請。");
   }
-  const date = cleanText(request.data?.date, 10);
+  const date = cleanText(request.data?.date, 32);
   if (request.data?.missingType && !["checkIn", "checkOut"].includes(request.data.missingType)) {
     throw new HttpsError("invalid-argument", "漏打卡類型無效。");
   }
@@ -456,7 +493,7 @@ exports.submitExceptionReason = callable(async function submitExceptionReason(re
   const caseId = `${date}_${employee.id}${missingType === "checkOut" ? "_checkOut" : ""}`;
   const category = cleanText(request.data?.category, 40);
   const reason = cleanText(request.data?.reason, 1000);
-  const requestedTime = cleanText(request.data?.requestedTime, 5);
+  const requestedTime = cleanText(request.data?.requestedTime, 20);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !["forgot", "device_failure", "fieldwork", "leave_pending", "other"].includes(category)
     || !reason || !/^([01]\d|2[0-3]):[0-5]\d$/.test(requestedTime)) {
     throw new HttpsError("invalid-argument", "請選擇原因分類，並填寫實際時間與說明。");
@@ -476,18 +513,25 @@ exports.submitExceptionReason = callable(async function submitExceptionReason(re
       throw new HttpsError("failed-precondition", "該日期不符合這項漏打卡申請條件。");
     }
   }
-  if (missingType === "checkOut") {
-    const rows = await recordsForDate(employee.id, date);
-    if (!validCheckoutCorrectionTime(rows, date, requestedTime)) {
-      throw new HttpsError("invalid-argument", "實際離開時間必須晚於當日簽到時間。");
-    }
-  }
   const now = new Date();
+  const guardRef = db.doc(`punchGuards/${date}_${employee.id}`);
+  const auditRef = db.collection("auditEvents").doc();
   await db.runTransaction(async (transaction) => {
     const latest = await transaction.get(ref);
     if (latest.exists && (latest.data().userId !== employee.id
       || !["pending_employee_reason", "overdue", "needs_more_info"].includes(latest.data().status))) {
       throw new HttpsError("failed-precondition", "案件狀態已變更，請重新載入。");
+    }
+    await transaction.get(guardRef);
+    const rows = attendanceRows(await transaction.get(recordsQuery(employee.id, date)));
+    assertCorrectionInsertion(rows, date, requestedTime, missingType, now);
+    const openCheckIn = attendanceState(rows).openCheckIn;
+    if (missingType === "checkOut" && !validCheckoutCorrectionTime(rows, date, requestedTime)) {
+      throw new HttpsError("failed-precondition", "實際離開時間必須晚於最後一筆未簽退的簽到。");
+    }
+    if (latest.exists && (latest.data().date !== date
+      || (latest.data().missingType === "checkOut" ? "checkOut" : "checkIn") !== missingType)) {
+      throw new HttpsError("failed-precondition", "案件日期或漏打卡類型不符。");
     }
     transaction.set(ref, {
       ...(latest.exists ? {} : {
@@ -508,13 +552,16 @@ exports.submitExceptionReason = callable(async function submitExceptionReason(re
       reasonCategory: category,
       reason,
       requestedTime,
+      anchorCheckInId: missingType === "checkOut" ? openCheckIn.id : "",
       status: "pending_manager_review",
       submittedAt: FieldValue.serverTimestamp(),
       updatedAt: FieldValue.serverTimestamp(),
       timeline: FieldValue.arrayUnion({ action: "reason_submitted", actorId: employee.id, at: now.toISOString() })
     }, { merge: true });
+    transactionAudit(transaction, auditRef, "attendance_exception.reason_submitted", employee, {
+      targetUserId: employee.id, department: employee.department || "", caseId, category, missingType
+    });
   });
-  await audit("attendance_exception.reason_submitted", employee, { targetUserId: employee.id, department: employee.department, caseId, category, missingType });
   return { status: "pending_manager_review" };
 });
 
@@ -523,101 +570,131 @@ exports.reviewException = callable(async function reviewException(request) {
   const caseId = cleanText(request.data?.caseId, 128);
   const decision = cleanText(request.data?.decision, 40);
   const note = cleanText(request.data?.note, 1000);
-  if (!["approved", "rejected", "needs_more_info"].includes(decision)) throw new HttpsError("invalid-argument", "審核決定無效。");
-  const ref = db.doc(`attendanceExceptions/${caseId}`);
-  const snap = await ref.get();
-  if (!snap.exists) throw new HttpsError("not-found", "找不到未打卡案件。");
-  const exception = snap.data();
-  const missingType = exception.missingType === "checkOut" ? "checkOut" : "checkIn";
-  const employee = await profileFor(exception.userId);
-  requireReviewer(reviewer, employee);
-  if (exception.status !== "pending_manager_review" && !(exception.status === "approved" && decision === "approved")) {
-    throw new HttpsError("failed-precondition", "只有已送審案件可以審核；已核准案件僅能補回出勤紀錄。");
+  const suppliedTime = cleanText(request.data?.correctionTime, 20);
+  if (!caseId || caseId.includes("/") || !["approved", "rejected", "needs_more_info"].includes(decision)) {
+    throw new HttpsError("invalid-argument", "案件編號或審核決定無效。");
   }
-  const status = decision === "needs_more_info" ? "needs_more_info" : decision;
-  let correctionRecordId = exception.manualCorrectionRecordId || "";
-  let correctionTime = "";
-  if (decision === "approved") {
-    correctionTime = cleanText(request.data?.correctionTime, 5)
-      || cleanText(exception.requestedTime, 5)
-      || timeMentionedInReason(exception.reason)
-      || cleanText(missingType === "checkOut" ? exception.workEnd : exception.workStart, 5)
-      || (missingType === "checkOut" ? "18:00" : "09:00");
-    if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(correctionTime)) {
-      throw new HttpsError("invalid-argument", "補登時間格式不正確。");
+  const ref = db.doc(`attendanceExceptions/${caseId}`);
+  const initialSnap = await ref.get();
+  if (!initialSnap.exists) throw new HttpsError("not-found", "找不到未打卡案件。");
+  const initial = initialSnap.data();
+  const employee = await profileFor(initial.userId);
+  requireReviewer(reviewer, employee);
+  const missingType = initial.missingType === "checkOut" ? "checkOut" : "checkIn";
+  const date = initial.date;
+  const settingsSnap = await db.doc("workSettings/default").get();
+  const settings = settingsSnap.exists ? settingsSnap.data() : {};
+  const shift = normalizedShift(employee, settings);
+  const approvedLeaves = decision === "approved" ? await approvedLeavesForDate(employee.id, date) : [];
+  const guardRef = db.doc(`punchGuards/${date}_${employee.id}`);
+  const correctionRef = db.doc(`attendance/exception_${caseId}_${missingType}`);
+  const correctionAuditRef = db.collection("auditEvents").doc();
+  const reviewAuditRef = db.collection("auditEvents").doc();
+  const now = new Date();
+  let result;
+
+  await db.runTransaction(async (transaction) => {
+    const currentSnap = await transaction.get(ref);
+    if (!currentSnap.exists) throw new HttpsError("not-found", "找不到未打卡案件。");
+    const current = currentSnap.data();
+    if (current.userId !== employee.id || current.date !== date
+      || (current.missingType === "checkOut" ? "checkOut" : "checkIn") !== missingType) {
+      throw new HttpsError("failed-precondition", "案件內容已變更，請重新載入。");
     }
-    const rows = await recordsForDate(employee.id, exception.date);
-    const existingPunch = rows.find((row) => row.type === missingType);
-    if (missingType === "checkOut") {
-      if (!validCheckoutCorrectionTime(rows, exception.date, correctionTime)) {
-        throw new HttpsError("failed-precondition", "補登簽退時間必須晚於當日簽到時間。");
+    if (current.status !== "pending_manager_review" && !(current.status === "approved" && decision === "approved")) {
+      throw new HttpsError("failed-precondition", "只有已送審案件可以審核；已核准案件僅能補回原補登紀錄。");
+    }
+    let recordId = "";
+    let correctionTime = "";
+    if (decision === "approved") {
+      correctionTime = suppliedTime || cleanText(current.requestedTime, 20);
+      // Only an explicitly supplied or previously submitted actual time is usable.
+      if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(correctionTime)) {
+        throw new HttpsError("invalid-argument", "核准或補回時必須填寫實際打卡時間。");
+      }
+      await transaction.get(guardRef);
+      const rows = attendanceRows(await transaction.get(recordsQuery(employee.id, date)));
+      const correctionSnap = await transaction.get(correctionRef);
+      const linked = rows.find((row) => row.id === current.manualCorrectionRecordId);
+      const deterministic = correctionSnap.exists ? { ...correctionSnap.data(), id: correctionSnap.id } : null;
+      if (deterministic && !correctionBelongsToCase(deterministic, employee.id, date, missingType, caseId)) {
+        throw new HttpsError("failed-precondition", "補登編號已有其他紀錄，不能覆寫。");
+      }
+      const owned = correctionBelongsToCase(linked, employee.id, date, missingType, caseId) ? linked : deterministic;
+      const timestamp = taipeiDateTime(date, correctionTime);
+      if (owned) {
+        if (timestampDate(owned.timestamp).getTime() !== timestamp.getTime()) {
+          throw new HttpsError("failed-precondition", "原補登紀錄已存在，不能透過重審修改實際時間。");
+        }
+        recordId = owned.id;
+        if (current.status === "approved") {
+          result = { status: "approved", recordId, idempotent: true };
+          return;
+        }
+      } else {
+        // A previously approved case may repair a deleted/missing correction, but never an existing punch.
+        if (current.status === "approved" && !suppliedTime) {
+          throw new HttpsError("invalid-argument", "補回已核准案件時，請明確填寫實際打卡時間。");
+        }
+        const validation = assertCorrectionInsertion(rows, date, correctionTime, missingType, now);
+        const openCheckIn = attendanceState(rows).openCheckIn;
+        if (missingType === "checkOut" && (!validCheckoutCorrectionTime(rows, date, correctionTime)
+          || (current.anchorCheckInId && current.anchorCheckInId !== openCheckIn?.id))) {
+          throw new HttpsError("failed-precondition", "最後未簽退的簽到已變更，請重新確認案件與實際時間。");
+        }
+        recordId = correctionRef.id;
+        const correction = {
+          userId: employee.id,
+          userName: employee.name || employee.email || "",
+          department: employee.department || "",
+          type: missingType,
+          shiftId: shift.id,
+          shiftName: shift.name,
+          workStart: shift.workStart,
+          workEnd: shift.workEnd,
+          lateGraceMinutes: Number(settings.lateGraceMinutes || 0),
+          timestamp: Timestamp.fromDate(validation.timestamp),
+          serverReceivedAt: FieldValue.serverTimestamp(),
+          date,
+          latitude: null,
+          longitude: null,
+          locationDecision: "manager_approved_exception",
+          status: resolveStatusWithLeaves(missingType, validation.timestamp, date, shift, settings, approvedLeaves),
+          source: "manager_approved_exception",
+          manualCorrection: true,
+          correctionReason: current.reason || note || "主管核准缺卡補登",
+          correctedBy: reviewer.id,
+          correctedByName: reviewer.name || reviewer.email || "",
+          exceptionId: caseId,
+          createdAt: FieldValue.serverTimestamp()
+        };
+        transaction.create(correctionRef, correction);
+        writePunchGuard(transaction, guardRef, employee.id, date, [...rows, correction]);
+        transactionAudit(transaction, correctionAuditRef, "attendance.manager_correction", reviewer, {
+          targetUserId: employee.id, department: employee.department || "", recordId,
+          date, time: correctionTime, type: missingType, caseId
+        });
       }
     }
-    if (existingPunch) {
-      correctionRecordId = existingPunch.id;
-    } else {
-      const settingsSnap = await db.doc("workSettings/default").get();
-      const settings = settingsSnap.exists ? settingsSnap.data() : {};
-      const shift = normalizedShift(employee, settings);
-      const timestamp = taipeiDateTime(exception.date, correctionTime);
-      const approvedLeaves = await approvedLeavesForDate(employee.id, exception.date);
-      const correctionRef = db.doc(`attendance/exception_${caseId}_${missingType}`);
-      correctionRecordId = correctionRef.id;
-      await correctionRef.set({
-        userId: employee.id,
-        userName: employee.name || employee.email || "",
-        department: employee.department || "",
-        type: missingType,
-        shiftId: shift.id,
-        shiftName: shift.name,
-        workStart: shift.workStart,
-        workEnd: shift.workEnd,
-        lateGraceMinutes: Number(settings.lateGraceMinutes || 0),
-        timestamp: Timestamp.fromDate(timestamp),
-        serverReceivedAt: FieldValue.serverTimestamp(),
-        date: exception.date,
-        latitude: null,
-        longitude: null,
-        locationDecision: "manager_approved_exception",
-        status: resolveStatusWithLeaves(missingType, timestamp, exception.date, shift, settings, approvedLeaves),
-        source: "manager_approved_exception",
-        manualCorrection: true,
-        correctionReason: exception.reason || note || (missingType === "checkOut" ? "主管核准漏簽退原因" : "主管核准未打卡原因"),
-        correctedBy: reviewer.id,
-        correctedByName: reviewer.name || reviewer.email || "",
-        exceptionId: caseId,
-        createdAt: FieldValue.serverTimestamp()
-      }, { merge: true });
-      await rebuildAttendanceDaily(employee, exception.date, settings);
-      await audit("attendance.manager_correction", reviewer, {
-        targetUserId: employee.id,
-        department: employee.department,
-        recordId: correctionRecordId,
-        date: exception.date,
-        time: correctionTime,
-        type: missingType,
-        caseId
-      });
-    }
-  }
-  await ref.update({
-    status,
-    reviewNote: note,
-    ...(decision === "approved" ? { requestedTime: correctionTime, manualCorrectionRecordId: correctionRecordId } : {}),
-    reviewedBy: reviewer.id,
-    reviewedByName: reviewer.name || reviewer.email || "",
-    reviewedAt: FieldValue.serverTimestamp(),
-    updatedAt: FieldValue.serverTimestamp(),
-    timeline: FieldValue.arrayUnion({ action: `review_${decision}`, actorId: reviewer.id, at: new Date().toISOString(), note })
+    transaction.update(ref, {
+      status: decision,
+      reviewNote: note,
+      ...(decision === "approved" ? { requestedTime: correctionTime, manualCorrectionRecordId: recordId } : {}),
+      reviewedBy: reviewer.id,
+      reviewedByName: reviewer.name || reviewer.email || "",
+      reviewedAt: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
+      timeline: FieldValue.arrayUnion({ action: `review_${decision}`, actorId: reviewer.id, at: now.toISOString(), note })
+    });
+    transactionAudit(transaction, reviewAuditRef, "attendance_exception.reviewed", reviewer, {
+      targetUserId: employee.id, department: employee.department || "", caseId, decision, note, missingType
+    });
+    result = { status: decision, ...(recordId ? { recordId } : {}) };
   });
-  await audit("attendance_exception.reviewed", reviewer, { targetUserId: employee.id, department: employee.department, caseId, decision, note, missingType });
-  return { status };
+  // This derived view is also rebuilt after an idempotent retry of a committed approval.
+  if (decision === "approved") await rebuildAttendanceDaily(employee, date, settings);
+  return result;
 });
-
-function timeMentionedInReason(reason) {
-  const match = String(reason || "").match(/(?:^|\D)([01]?\d|2[0-3])[:：]([0-5]\d)(?:\D|$)/);
-  return match ? `${String(match[1]).padStart(2, "0")}:${match[2]}` : "";
-}
 
 exports.saveWorkSite = callable(async function saveWorkSite(request) {
   const admin = await profileFor(request.auth.uid);
@@ -682,60 +759,91 @@ exports.createManualCorrection = callable(async function createManualCorrection(
   requireAdmin(admin);
   const data = request.data || {};
   const employee = await profileFor(cleanText(data.userId, 128));
-  const date = cleanText(data.date, 10);
+  const date = cleanText(data.date, 32);
   const type = data.type;
-  const time = cleanText(data.time, 5);
+  const time = cleanText(data.time, 20);
   const reason = cleanText(data.reason, 1000);
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !/^\d{2}:\d{2}$/.test(time)
-    || !["checkIn", "checkOut"].includes(type) || !reason) {
-    throw new HttpsError("invalid-argument", "補登日期、時間、類型及原因必須完整。");
+  const exceptionId = cleanText(data.exceptionId, 128) || null;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(time)
+    || !["checkIn", "checkOut"].includes(type) || !reason || exceptionId?.includes("/")) {
+    throw new HttpsError("invalid-argument", "補登日期、實際時間、類型及原因必須完整且有效。");
   }
-  const timestamp = taipeiDateTime(date, time);
   const settingsSnap = await db.doc("workSettings/default").get();
   const settings = settingsSnap.exists ? settingsSnap.data() : {};
   const shift = normalizedShift(employee, settings);
-  const [approvedLeaves, existingRows] = await Promise.all([
-    approvedLeavesForDate(employee.id, date),
-    recordsForDate(employee.id, date)
-  ]);
-  const hasEarlierCheckIn = type === "checkIn"
-    && existingRows.some((row) => row.type === "checkIn" && timestampDate(row.timestamp) <= timestamp);
-  const status = hasEarlierCheckIn
-    ? "normal"
-    : resolveStatusWithLeaves(type, timestamp, date, shift, settings, approvedLeaves);
-  const ref = db.collection("attendance").doc();
-  const exceptionId = cleanText(data.exceptionId, 128) || null;
-  await ref.set({
-    userId: employee.id,
-    userName: employee.name || employee.email || "",
-    department: employee.department || "",
-    type,
-    shiftId: shift.id,
-    shiftName: shift.name,
-    workStart: shift.workStart,
-    workEnd: shift.workEnd,
-    lateGraceMinutes: Number(settings.lateGraceMinutes || 0),
-    timestamp: Timestamp.fromDate(timestamp),
-    serverReceivedAt: FieldValue.serverTimestamp(),
-    date,
-    latitude: null,
-    longitude: null,
-    locationDecision: "manual_correction",
-    status,
-    source: "admin_manual_correction",
-    manualCorrection: true,
-    correctionReason: reason,
-    correctedBy: admin.id,
-    correctedByName: admin.name || admin.email || "",
-    exceptionId,
-    createdAt: FieldValue.serverTimestamp()
+  const approvedLeaves = await approvedLeavesForDate(employee.id, date);
+  const ref = db.doc(`attendance/manual_${date}_${employee.id}_${type}_${time.replace(":", "")}`);
+  const exceptionRef = exceptionId ? db.doc(`attendanceExceptions/${exceptionId}`) : null;
+  const guardRef = db.doc(`punchGuards/${date}_${employee.id}`);
+  const auditRef = db.collection("auditEvents").doc();
+  const now = new Date();
+  let idempotent = false;
+  await db.runTransaction(async (transaction) => {
+    await transaction.get(guardRef);
+    const rows = attendanceRows(await transaction.get(recordsQuery(employee.id, date)));
+    const existing = await transaction.get(ref);
+    const exceptionSnap = exceptionRef ? await transaction.get(exceptionRef) : null;
+    if (exceptionRef && (!exceptionSnap.exists || exceptionSnap.data().userId !== employee.id
+      || exceptionSnap.data().date !== date
+      || (exceptionSnap.data().missingType === "checkOut" ? "checkOut" : "checkIn") !== type)) {
+      throw new HttpsError("failed-precondition", "關聯缺卡案件的員工、日期或漏打卡類型不符。");
+    }
+    if (existing.exists) {
+      const prior = existing.data();
+      if (prior.userId !== employee.id || prior.date !== date || prior.type !== type
+        || prior.source !== "admin_manual_correction" || prior.exceptionId !== exceptionId
+        || prior.correctionReason !== reason
+        || timestampDate(prior.timestamp).getTime() !== taipeiDateTime(date, time).getTime()) {
+        throw new HttpsError("failed-precondition", "補登編號已有其他紀錄，不能覆寫。");
+      }
+      idempotent = true;
+      return;
+    }
+    const validation = assertCorrectionInsertion(rows, date, time, type, now);
+    if (exceptionSnap?.exists && type === "checkOut") {
+      const openCheckIn = attendanceState(rows).openCheckIn;
+      if (!validCheckoutCorrectionTime(rows, date, time)
+        || (exceptionSnap.data().anchorCheckInId && exceptionSnap.data().anchorCheckInId !== openCheckIn?.id)) {
+        throw new HttpsError("failed-precondition", "關聯案件的最後未簽退簽到已變更，請重新確認。");
+      }
+    }
+    const hasEarlierCheckIn = type === "checkIn"
+      && rows.some((row) => row.type === "checkIn" && row.timestamp < validation.timestamp);
+    const correction = {
+      userId: employee.id,
+      userName: employee.name || employee.email || "",
+      department: employee.department || "",
+      type,
+      shiftId: shift.id,
+      shiftName: shift.name,
+      workStart: shift.workStart,
+      workEnd: shift.workEnd,
+      lateGraceMinutes: Number(settings.lateGraceMinutes || 0),
+      timestamp: Timestamp.fromDate(validation.timestamp),
+      serverReceivedAt: FieldValue.serverTimestamp(),
+      date,
+      latitude: null,
+      longitude: null,
+      locationDecision: "manual_correction",
+      status: hasEarlierCheckIn ? "normal" : resolveStatusWithLeaves(type, validation.timestamp, date, shift, settings, approvedLeaves),
+      source: "admin_manual_correction",
+      manualCorrection: true,
+      correctionReason: reason,
+      correctedBy: admin.id,
+      correctedByName: admin.name || admin.email || "",
+      exceptionId,
+      createdAt: FieldValue.serverTimestamp()
+    };
+    transaction.create(ref, correction);
+    writePunchGuard(transaction, guardRef, employee.id, date, [...rows, correction]);
+    if (exceptionRef) transaction.update(exceptionRef, { manualCorrectionRecordId: ref.id, updatedAt: FieldValue.serverTimestamp() });
+    transactionAudit(transaction, auditRef, "attendance.manual_correction", admin, {
+      targetUserId: employee.id, department: employee.department || "", recordId: ref.id,
+      date, time, type, reason, exceptionId
+    });
   });
-  if (exceptionId) {
-    await db.doc(`attendanceExceptions/${exceptionId}`).set({ manualCorrectionRecordId: ref.id, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
-  }
   await rebuildAttendanceDaily(employee, date, settings);
-  await audit("attendance.manual_correction", admin, { targetUserId: employee.id, department: employee.department, recordId: ref.id, date, time, type, reason, exceptionId });
-  return { recordId: ref.id };
+  return { recordId: ref.id, ...(idempotent ? { idempotent: true } : {}) };
 });
 
 function leaveCoversShift(leaveRows, userId, date, shift) {

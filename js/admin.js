@@ -28,6 +28,8 @@ import { renderSecurityAdmin } from "./security-admin.js?v=20260724-5";
 import { correctionDisplayTime } from "./attendance-correction.js";
 import { findSpecialClosure } from "./work-schedule.js";
 import { calculateDailyOvertimeHours } from "./overtime-hours.js";
+import { analyzeAttendanceSequence } from "./attendance-sequence.js";
+import { requestManualAttendanceCorrection, validManualAttendanceInput } from "./manual-attendance-dialog.js";
 
 const mode = document.body.dataset.adminMode;
 const titleMap = {
@@ -1045,6 +1047,13 @@ function renderSelectedAttendance(userId, usersById, allAttendanceRows, allLeave
   const userApprovedLeaves = approvedLeaveRows.filter((row) => row.userId === userId);
   const summaryRows = buildAttendanceSummaryRows(attendanceRows, user, settings, userApprovedLeaves, period);
   const monthlyStats = buildMonthlyAttendanceStats(summaryRows);
+  const recordsByDate = new Map();
+  attendanceRows.forEach((row) => {
+    const date = row.date || dateKeyFromTimestamp(row.timestamp);
+    if (!recordsByDate.has(date)) recordsByDate.set(date, []);
+    recordsByDate.get(date).push(row);
+  });
+  const sequencesByDate = new Map([...recordsByDate].map(([date, rows]) => [date, analyzeAttendanceSequence(rows)]));
 
   periodLabel.textContent = `${period.year} 年 ${period.month} 月 - ${user.name || user.email || "已選員工"}`;
   leavePeriodLabel.textContent = `${period.year} 年 ${period.month} 月 - ${user.name || user.email || "已選員工"}`;
@@ -1095,7 +1104,8 @@ function renderSelectedAttendance(userId, usersById, allAttendanceRows, allLeave
   }).join("") : `<tr><td colspan="5" class="muted">此員工本月尚無請假紀錄</td></tr>`;
 
   detailBody.innerHTML = attendanceRows.length ? attendanceRows.map((row) => {
-    const effectiveStatus = attendanceRecordStatusForReport(row, user, settings, userApprovedLeaves);
+    const date = row.date || dateKeyFromTimestamp(row.timestamp);
+    const effectiveStatus = attendanceRecordStatusForReport(row, user, settings, userApprovedLeaves, sequencesByDate.get(date));
     return `<tr>
       <td>${fmtDateTime(row.timestamp)}</td>
       <td>${row.userName || user.name || "-"}</td>
@@ -1191,13 +1201,17 @@ function buildMonthlyAttendanceStats(summaryRows) {
   const leaveHours = Number(summaryRows.reduce((sum, row) => sum + Number(row.creditedLeaveHours || 0), 0).toFixed(2));
   const expectedHours = Number(summaryRows.reduce((sum, row) => sum + Number(row.expectedHours || 0), 0).toFixed(2));
   const creditedHours = Number((workHours + leaveHours).toFixed(2));
+  const confirmedRows = summaryRows.filter((row) => !row.pendingCorrection);
+  const confirmedExpectedHours = confirmedRows.reduce((sum, row) => sum + Number(row.expectedHours || 0), 0);
+  const confirmedCreditedHours = confirmedRows.reduce((sum, row) => sum + Number(row.workHours || 0) + Number(row.creditedLeaveHours || 0), 0);
   return {
     days: summaryRows.length,
     expectedHours,
     workHours,
     leaveHours,
     creditedHours,
-    shortageHours: Number(Math.max(0, expectedHours - creditedHours).toFixed(2)),
+    shortageHours: Number(Math.max(0, confirmedExpectedHours - confirmedCreditedHours).toFixed(2)),
+    pendingCorrectionCount: summaryRows.filter((row) => row.pendingCorrection).length,
     lateCount: summaryRows.filter((row) => row.lateMinutes > 0).length,
     lateMinutes: summaryRows.reduce((sum, row) => sum + Number(row.lateMinutes || 0), 0),
     earlyLeaveCount: summaryRows.filter((row) => row.earlyLeaveMinutes > 0).length,
@@ -1219,9 +1233,9 @@ function monthlyStatsHtml(stats) {
   return `
     <div class="col-md-2"><div class="border rounded p-2"><div class="small muted">出勤日數</div><div class="fw-bold">${stats.days} 天</div></div></div>
     <div class="col-md-2"><div class="border rounded p-2"><div class="small muted">應出勤</div><div class="fw-bold">${stats.expectedHours} 小時</div></div></div>
-    <div class="col-md-2"><div class="border rounded p-2"><div class="small muted">實際出勤</div><div class="fw-bold">${stats.workHours} 小時</div></div></div>
+    <div class="col-md-2"><div class="border rounded p-2"><div class="small muted">${stats.pendingCorrectionCount ? "已確認出勤" : "實際出勤"}</div><div class="fw-bold">${stats.workHours} 小時</div></div></div>
     <div class="col-md-2"><div class="border rounded p-2"><div class="small muted">核准請假</div><div class="fw-bold">${stats.leaveHours} 小時</div></div></div>
-    <div class="col-md-2"><div class="border rounded p-2"><div class="small muted">認列合計</div><div class="fw-bold">${stats.creditedHours} 小時</div><div class="small muted">不足 ${stats.shortageHours} 小時</div></div></div>
+    <div class="col-md-2"><div class="border rounded p-2"><div class="small muted">認列合計</div><div class="fw-bold">${stats.creditedHours} 小時</div><div class="small muted">${stats.pendingCorrectionCount ? "已確認" : ""}不足 ${stats.shortageHours} 小時${stats.pendingCorrectionCount ? `；${stats.pendingCorrectionCount} 天待補登` : ""}</div></div></div>
     <div class="col-md-2"><div class="border rounded p-2"><div class="small muted">異常</div><div class="fw-bold">${stats.abnormalCount} 天</div><div class="small muted">遲到 ${stats.lateCount} 次 / 早退 ${stats.earlyLeaveCount} 次</div></div></div>`;
 }
 
@@ -1510,19 +1524,20 @@ function buildAttendancePrintRows(user, summaryRows, attendanceRows, approvedLea
     }
     const date = `${period.year}-${String(period.month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
     const summary = summaryByDate.get(date);
+    const canCorrectDailyHours = correctDailyHours && !summary?.pendingCorrection;
     const dayLeaves = approvedLeaves.filter((item) => isLeaveOnDate(item, date));
     const leaveRanges = formatPrintLeaveRanges(dayLeaves, date);
     const isWorkTimeNotEnough = summary?.status === "workTimeNotEnough";
-    const statusNote = summary && summary.status !== "normal" && !(correctDailyHours && isWorkTimeNotEnough)
-      ? summaryStatusText(summary.status)
+    const statusNote = summary && summary.status !== "normal" && !(canCorrectDailyHours && isWorkTimeNotEnough)
+      ? summaryStatusText(summary.status, summary.missingType)
       : "";
     const leaveHours = Number(summary?.creditedLeaveHours || 0);
     const originalWorkHours = Number(summary?.workHours || 0);
     const availableWorkHours = Math.max(0, Number(settings.standardHours || 8) - leaveHours);
-    const correctedWorkHours = correctDailyHours
+    const correctedWorkHours = canCorrectDailyHours
       ? Math.min(originalWorkHours, availableWorkHours)
       : originalWorkHours;
-    const workHours = correctDailyHours && isWorkTimeNotEnough
+    const workHours = canCorrectDailyHours && isWorkTimeNotEnough
       ? Math.min(Math.round(correctedWorkHours), availableWorkHours)
       : correctedWorkHours;
     rows.push({
@@ -1530,7 +1545,7 @@ function buildAttendancePrintRows(user, summaryRows, attendanceRows, approvedLea
       weekday: weekdayShort(new Date(`${date}T00:00:00`)),
       isRestDay: isCompanyRestDay(date, settings),
       ...attendancePrintPunches(date, rowsByDate.get(date) || [], settings, {
-        enabled: correctDailyHours && user.workMode === "field",
+        enabled: canCorrectDailyHours && user.workMode === "field",
         employeeId: user.id,
         workStart: summary?.workStart || settings.workStart || "09:00",
         workEnd: summary?.effectiveWorkEnd || summary?.workEnd || settings.workEnd || "18:00"
@@ -1566,13 +1581,14 @@ function printClockTime(date) {
 
 function attendancePrintPunches(date, rows, settings, correction = {}) {
   const lunchEnd = timeToDate(date, settings.lunchEnd || "13:00");
+  const sequence = analyzeAttendanceSequence(rows);
   let ordered = [...rows]
-    .map((row) => ({ ...row, punchTime: timestampToDate(row.timestamp) }))
+    .map((row) => ({ ...row, punchTime: timestampToDate(row.timestamp), isFinalCheckOut: row === sequence.finalCheckOut }))
     .filter((row) => row.punchTime && !Number.isNaN(row.punchTime.getTime()))
     .sort((a, b) => a.punchTime.getTime() - b.punchTime.getTime());
   if (correction.enabled) {
     const firstCheckIn = ordered.find((row) => row.type === "checkIn");
-    const lastCheckOut = [...ordered].reverse().find((row) => row.type === "checkOut");
+    const lastCheckOut = ordered.find((row) => row.isFinalCheckOut);
     const windowMinutes = Number(settings.punchWindowMinutes || 13);
     ordered = ordered.map((row) => {
       const isBoundaryPunch = row === firstCheckIn || row === lastCheckOut;
@@ -1602,20 +1618,21 @@ function attendancePrintPunches(date, rows, settings, correction = {}) {
     const times = list
       .filter((row) => row.type === type)
       .map((row) => printTime(row.displayTime));
+    if (index === null) return times.join("\n");
     if (index === 0) return times[0] || "";
     return times.slice(index).join("\n");
   };
   const afternoonCheckOuts = afternoonRows
-    .filter((row) => row.type === "checkOut")
-    .map((row) => printTime(row.displayTime));
-  const finalAfternoonOut = afternoonCheckOuts.at(-1) || "";
-  const midAfternoonOuts = afternoonCheckOuts.length > 1 ? afternoonCheckOuts.slice(0, -1).join("\n") : "";
+    .filter((row) => row.type === "checkOut");
+  const finalAfternoonOut = printTime(afternoonCheckOuts.find((row) => row.isFinalCheckOut)?.displayTime);
+  const midAfternoonOuts = afternoonCheckOuts.filter((row) => !row.isFinalCheckOut)
+    .map((row) => printTime(row.displayTime)).join("\n");
   return {
     morningIn1: timesByType(morningRows, "checkIn", 0),
-    morningOut1: timesByType(morningRows, "checkOut", 0),
+    morningOut1: timesByType(morningRows, "checkOut", null),
     morningIn2: timesByType(morningRows, "checkIn", 1),
     afternoonOut1: midAfternoonOuts,
-    afternoonIn1: timesByType(afternoonRows, "checkIn", 0),
+    afternoonIn1: timesByType(afternoonRows, "checkIn", null),
     afternoonOut2: finalAfternoonOut
   };
 }
@@ -1652,7 +1669,7 @@ function downloadAttendanceCsv(summaryRows, user, period) {
     row.workHours,
     row.lateMinutes || 0,
     row.earlyLeaveMinutes || 0,
-    summaryStatusText(row.status)
+    summaryStatusText(row.status, row.missingType)
   ]);
   const csv = [headers, ...rows].map((row) => row.map(csvCell).join(",")).join("\r\n");
   const blob = new Blob([`\uFEFF${csv}`], { type: "text/csv;charset=utf-8" });
@@ -1850,7 +1867,8 @@ function csvCell(value) {
   return `"${String(value ?? "").replaceAll("\"", "\"\"")}"`;
 }
 
-function summaryStatusText(status) {
+function summaryStatusText(status, missingType = "") {
+  if (status === "incomplete" && missingType === "checkOut") return "漏簽退（待補登）";
   const labels = {
     normal: "正常",
     late: "遲到",
@@ -1880,11 +1898,10 @@ function buildAttendanceSummaryRows(attendanceRows, user, settings, approvedLeav
   return Array.from(groups.entries())
     .sort(([dateA], [dateB]) => dateB.localeCompare(dateA))
     .map(([date, rows]) => {
-      const ordered = [...rows].sort((a, b) => toMillis(a.timestamp) - toMillis(b.timestamp));
-      const checkIns = ordered.filter((row) => row.type === "checkIn");
-      const checkOuts = ordered.filter((row) => row.type === "checkOut");
-      const firstIn = checkIns[0] || null;
-      const lastOut = checkOuts[checkOuts.length - 1] || null;
+      const sequence = analyzeAttendanceSequence(rows);
+      const ordered = sequence.orderedRows;
+      const firstIn = sequence.firstCheckIn;
+      const lastOut = sequence.finalCheckOut;
       const source = firstIn || lastOut || ordered[0] || {};
       const shift = resolveReportShift(source, user, settings);
       const checkInDate = firstIn ? timestampToDate(firstIn.timestamp) : null;
@@ -1911,7 +1928,8 @@ function buildAttendanceSummaryRows(attendanceRows, user, settings, approvedLeav
         expectedHours,
         checkInText: checkInDate ? fmtTime(checkInDate) : "-",
         checkOutText: checkOutDate ? fmtTime(checkOutDate) : "-",
-        missingType: !firstIn ? "checkIn" : (!lastOut ? "checkOut" : ""),
+        missingType: !firstIn ? "checkIn" : (sequence.hasOpenCheckIn ? "checkOut" : ""),
+        pendingCorrection: sequence.hasOpenCheckIn,
         workHours,
         creditedLeaveHours,
         lateMinutes,
@@ -1967,27 +1985,15 @@ function calculateReportWorkHours(date, orderedRows, settings, approvedLeaves = 
 }
 
 function attendanceWorkRanges(orderedRows) {
-  const ranges = [];
-  let activeIn = null;
-  orderedRows.forEach((row) => {
-    const at = timestampToDate(row.timestamp);
-    if (!at || Number.isNaN(at.getTime())) return;
-    if (row.type === "checkIn") {
-      if (!activeIn) activeIn = at;
-      return;
-    }
-    if (row.type === "checkOut" && activeIn && at > activeIn) {
-      ranges.push({ start: activeIn, end: at });
-      activeIn = null;
-    }
-  });
-  return ranges;
+  return analyzeAttendanceSequence(orderedRows).workRanges;
 }
 
-function attendanceRecordStatusForReport(row, user, settings, approvedLeaves) {
+function attendanceRecordStatusForReport(row, user, settings, approvedLeaves, sequence) {
   const at = timestampToDate(row.timestamp);
   const date = row.date || dateKeyFromTimestamp(row.timestamp);
   if (!date || Number.isNaN(at.getTime())) return row.status || "normal";
+  if (sequence && row.type === "checkIn" && row !== sequence.firstCheckIn) return "normal";
+  if (sequence && row.type === "checkOut" && row !== sequence.finalCheckOut) return "normal";
   const shift = resolveReportShift(row, user, settings);
   const dayLeaves = approvedLeaves.filter((item) => isLeaveOnDate(item, date));
   if (row.type === "checkIn") {
@@ -2102,6 +2108,7 @@ function resolveReportStatus(firstIn, lastOut, creditedHours, lateMinutes, early
 
 function summaryStatusBadge(row) {
   if (row.status === "missing") return `<span class="badge text-bg-danger">未打卡</span>`;
+  if (row.status === "incomplete" && row.missingType === "checkOut") return `<span class="badge text-bg-warning">${summaryStatusText(row.status, row.missingType)}</span>`;
   if (row.status === "incomplete") return `<span class="badge text-bg-secondary">資料不完整</span>`;
   return badge(row.status);
 }
@@ -2128,30 +2135,26 @@ async function createManualAttendanceRecord(dataset, usersById, settings) {
   const shift = resolveReportShift({}, user, settings);
   const type = dataset.type;
   const date = dataset.date;
-  const defaultTime = type === "checkIn" ? shift.workStart : shift.workEnd;
+  const defaultTime = type === "checkIn" ? shift.workStart : "";
   const typeLabel = type === "checkIn" ? "簽到" : "簽退";
-  const time = window.prompt(`請輸入補登${typeLabel}時間（HH:mm）`, defaultTime);
-  if (time === null) return;
-  if (!/^\d{2}:\d{2}$/.test(time) || !isTimeValueValid(time)) {
-    showToast("補登時間格式錯誤，請使用 HH:mm，例如 18:00。", "warning");
-    return;
-  }
-
-  const reason = window.prompt("請輸入補登原因，例如：員工忘記打卡、設備異常");
-  if (reason === null) return;
-  if (!reason.trim()) {
-    showToast("補登原因必填，方便日後查核。", "warning");
-    return;
-  }
-
-  const timestamp = timeToDate(date, time);
-  await callSecureFunction("createManualCorrection", {
-    userId: user.id,
-    date,
-    type,
-    time,
-    reason: reason.trim()
+  const correction = await requestManualAttendanceCorrection({
+    userName: user.name || user.email || user.id, date, type, defaultTime
   });
+  if (!correction || !validManualAttendanceInput(correction.time, correction.reason)) return;
+  const { time, reason } = correction;
+
+  try {
+    await callSecureFunction("createManualCorrection", {
+      userId: user.id,
+      date,
+      type,
+      time,
+      reason: reason.trim()
+    });
+  } catch (error) {
+    showToast(`補登失敗：${error.message}`, "danger");
+    return;
+  }
   showToast(`${user.name || user.email} ${date} 已補登${typeLabel}`, "success");
   await refreshAttendancePage();
 }
