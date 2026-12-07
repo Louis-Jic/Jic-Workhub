@@ -52,7 +52,6 @@ function persistAttendanceSecurityState(host) {
 
 export async function renderSecurityAdmin(mode, profile, content) {
   if (mode === "attendance") await renderAttendanceSecurity(profile, content);
-  if (mode === "employees" && profile.role === "admin") await renderFieldAssignments(profile, content);
   if (mode === "settings" && profile.role === "admin") await renderWorkSites(content);
 }
 
@@ -393,59 +392,6 @@ async function renderWorkSites(content) {
       button.disabled = false;
     }
   });
-}
-
-async function renderFieldAssignments(profile, content) {
-  const [usersSnap, assignmentSnap] = await Promise.all([
-    getDocs(collection(db, "users")),
-    getDocs(collection(db, "fieldAssignments"))
-  ]);
-  const users = usersSnap.docs.map((item) => ({ id: item.id, ...item.data() })).filter((user) => user.isActive !== false);
-  const assignments = assignmentSnap.docs.map((item) => ({ id: item.id, ...item.data() })).sort((a, b) => toMillis(b.startAt) - toMillis(a.startAt));
-  const host = document.createElement("div");
-  host.className = "panel p-3 mt-3";
-  host.innerHTML = `<h2 class="h5 mb-1">外勤打卡配置</h2><p class="small muted">只有管理員能指定員工、核准時段與允許地點。</p>
-    <form class="row g-2" id="fieldAssignmentForm">
-      <div class="col-md-3"><label class="form-label">員工</label><select class="form-select" name="userId" required><option value="">請選員工</option>${users.map((user) => `<option value="${user.id}">${escapeHtml(user.name || user.email)}</option>`).join("")}</select></div>
-      <div class="col-md-3"><label class="form-label">外勤名稱</label><input class="form-control" name="name" placeholder="客戶拜訪" required></div>
-      <div class="col-md-3"><label class="form-label">開始</label><input class="form-control" type="datetime-local" name="startAt" required></div>
-      <div class="col-md-3"><label class="form-label">結束</label><input class="form-control" type="datetime-local" name="endAt" required></div>
-      <div class="col-md-2"><label class="form-label">緯度</label><input class="form-control" type="number" step="any" name="latitude" required></div>
-      <div class="col-md-2"><label class="form-label">經度</label><input class="form-control" type="number" step="any" name="longitude" required></div>
-      <div class="col-md-2"><label class="form-label">半徑</label><input class="form-control" type="number" min="20" max="5000" name="radiusM" value="150" required></div>
-      <div class="col-md-4"><label class="form-label">配置原因</label><input class="form-control" name="reason" required></div>
-      <div class="col-md-2 d-grid align-items-end"><button class="btn btn-primary">新增外勤</button></div>
-    </form>
-    <div class="table-responsive mt-3"><table class="table table-sm"><thead><tr><th>員工</th><th>外勤</th><th>期間</th><th>半徑</th><th>原因</th></tr></thead><tbody>
-      ${assignments.length ? assignments.slice(0, 30).map((row) => `<tr><td>${escapeHtml(row.userName)}</td><td>${escapeHtml(row.name)}</td><td>${fmtDateTime(row.startAt)} ～ ${fmtDateTime(row.endAt)}</td><td>${row.radiusM} m</td><td>${escapeHtml(row.reason)}</td></tr>`).join("") : `<tr><td colspan="5" class="muted">目前沒有外勤配置</td></tr>`}
-    </tbody></table></div>`;
-  content.appendChild(host);
-  host.querySelector("#fieldAssignmentForm").addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const form = event.currentTarget;
-    const button = form.querySelector("button");
-    button.disabled = true;
-    try {
-      await callSecureFunction("saveFieldAssignment", {
-        userId: form.elements.userId.value, name: form.elements.name.value.trim(),
-        startAt: new Date(form.elements.startAt.value).toISOString(), endAt: new Date(form.elements.endAt.value).toISOString(),
-        latitude: Number(form.elements.latitude.value), longitude: Number(form.elements.longitude.value), radiusM: Number(form.elements.radiusM.value),
-        maxAccuracyM: 150, reason: form.elements.reason.value.trim(), active: true
-      });
-      showToast("外勤配置已新增", "success");
-      location.reload();
-    } catch (error) {
-      showToast(error.message, "danger");
-      button.disabled = false;
-    }
-  });
-}
-
-function toMillis(value) {
-  if (!value) return 0;
-  if (value.toMillis) return value.toMillis();
-  if (value.toDate) return value.toDate().getTime();
-  return new Date(value).getTime();
 }
 
 function escapeHtml(value) {
