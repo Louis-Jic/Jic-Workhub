@@ -44,6 +44,8 @@ const adminHandlers = createAdminHandlers({
 
 exports.createEmployeeAccount = callable(adminHandlers.createEmployeeAccount);
 exports.updateEmployee = callable(adminHandlers.updateEmployee);
+exports.previewEmployeeImport = callable(adminHandlers.previewEmployeeImport);
+exports.saveEmployeeImport = callable(adminHandlers.saveEmployeeImport);
 exports.reviewHrRequest = callable(adminHandlers.reviewHrRequest);
 exports.recalculateOvertimeRequest = callable(adminHandlers.recalculateOvertimeRequest);
 exports.voidApprovedLeave = callable(adminHandlers.voidApprovedLeave);

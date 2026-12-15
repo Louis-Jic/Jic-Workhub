@@ -51,9 +51,9 @@ content.innerHTML = `
       <div class="panel p-3">
         <h2 class="h5 mb-3">個人資訊</h2>
         <dl class="row mb-0">
-          <dt class="col-4">姓名</dt><dd class="col-8">${profile.name || "-"}</dd>
-          <dt class="col-4">部門</dt><dd class="col-8">${profile.department || "-"}</dd>
-          <dt class="col-4">Email</dt><dd class="col-8">${profile.email || "-"}</dd>
+          <dt class="col-4">姓名</dt><dd class="col-8">${escapeHtml(profile.name || "-")}</dd>
+          <dt class="col-4">部門</dt><dd class="col-8">${escapeHtml(profile.department || "-")}</dd>
+          <dt class="col-4">Email</dt><dd class="col-8">${escapeHtml(profile.email || "-")}</dd>
         </dl>
       </div>
     </div>

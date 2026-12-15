@@ -165,6 +165,149 @@ test("員工新增與編輯可設定地區與到職日期，省略欄位時保�
   assert.equal(db.documents.get("users/u1").startDate, "");
 });
 
+function employeeImportFixture(role = "admin") {
+  const db = fakeFirestore({
+    "users/actor": { name: "管理員", email: "admin@example.test", role, department: "管理部" },
+    "users/another-admin": { name: "另一位管理員", email: "other-admin@example.test", role: "admin", department: "管理部" },
+    "users/u1": {
+      email: "First@example.test", name: "甲員工", department: "管理部", annualLeaveHours: 16,
+      compensatoryLeaveHours: 5.5, role: "manager", isActive: true, workRegion: "north", startDate: "2024-06-01"
+    },
+    "users/u2": { email: "second@example.test", name: "乙員工", department: "業務部", annualLeaveHours: 12 }
+  });
+  const handlers = handlersFor(db, { daily: [], guard: [] }, role, {
+    profileFor: async (uid) => ({ id: uid, ...db.documents.get("users/" + uid) }),
+    getAuthClient: () => assert.fail("員工資料批次匯入不應變更登入帳號")
+  });
+  return { db, handlers };
+}
+
+function employeeImportRequest(rows, version, uid = "actor") {
+  return { auth: { uid }, data: { rows, version } };
+}
+
+test("員工匯入預覽不寫入，確認後只更新有差異的欄位並為每人留下稽核", async () => {
+  const { db, handlers } = employeeImportFixture();
+  const rows = [
+    {
+      line: 2, userId: "u1", email: "first@example.test",
+      fields: {
+        name: "甲員工更名", department: "財務部", workRegion: "南部", startDate: "2028/2/29",
+        annualLeaveHours: "0", compensatoryLeaveHours: " "
+      }
+    },
+    { line: 3, email: " second@example.test ", fields: { compensatoryLeaveHours: "2.5" } },
+    { line: 4, email: "admin@example.test", fields: { workRegion: "未設定", startDate: "未設定" } }
+  ];
+  const before = [...db.documents.entries()];
+  const preview = await handlers.previewEmployeeImport(employeeImportRequest(rows));
+  assert.equal(preview.unchanged, 1);
+  assert.deepEqual(preview.problems, []);
+  assert.match(preview.version, /^[a-f0-9]{64}$/);
+  assert.deepEqual(preview.changes, [
+    {
+      line: 2, email: "First@example.test", name: "甲員工", fields: [
+        { field: "name", before: "甲員工", after: "甲員工更名" },
+        { field: "department", before: "管理部", after: "財務部" },
+        { field: "workRegion", before: "north", after: "south" },
+        { field: "startDate", before: "2024-06-01", after: "2028-02-29" },
+        { field: "annualLeaveHours", before: 16, after: 0 }
+      ]
+    },
+    {
+      line: 3, email: "second@example.test", name: "乙員工",
+      fields: [{ field: "compensatoryLeaveHours", before: 0, after: 2.5 }]
+    }
+  ]);
+  assert.deepEqual([...db.documents.entries()], before);
+
+  assert.deepEqual(await handlers.saveEmployeeImport(employeeImportRequest(rows, preview.version)), { updated: 2 });
+  const { updatedAt, ...employee } = db.documents.get("users/u1");
+  assert.ok(updatedAt);
+  assert.deepEqual(employee, {
+    email: "First@example.test", name: "甲員工更名", department: "財務部", role: "manager", isActive: true,
+    workRegion: "south", startDate: "2028-02-29", annualLeaveHours: 0,
+    compensatoryLeaveHours: 5.5, updatedBy: "actor"
+  });
+  assert.equal(db.documents.get("users/u2").annualLeaveHours, 12);
+  assert.equal(db.documents.get("users/u2").compensatoryLeaveHours, 2.5);
+  assert.equal(Object.hasOwn(db.documents.get("users/actor"), "startDate"), false);
+  assert.equal(Object.hasOwn(db.documents.get("users/actor"), "workRegion"), false);
+  const auditEvents = [...db.documents.entries()].filter(([path]) => path.startsWith("auditEvents/")).map(([, audit]) => audit);
+  assert.deepEqual(auditEvents.map(({ actorId, action, department, targetUserId, details }) => (
+    { actorId, action, department, targetUserId, details }
+  )), [
+    {
+      actorId: "actor", action: "employee.imported", department: "財務部", targetUserId: "u1",
+      details: { changes: preview.changes[0].fields, batchVersion: preview.version }
+    },
+    {
+      actorId: "actor", action: "employee.imported", department: "業務部", targetUserId: "u2",
+      details: { changes: preview.changes[1].fields, batchVersion: preview.version }
+    }
+  ]);
+  await assert.rejects(handlers.saveEmployeeImport(employeeImportRequest(rows, preview.version)), { code: "failed-precondition" });
+  assert.equal([...db.documents.keys()].filter((key) => key.startsWith("auditEvents/")).length, 2);
+});
+
+test("員工匯入禁止非管理員、受保護欄位、重複帳號及格式不符，並回報對應列", async () => {
+  const { db, handlers } = employeeImportFixture();
+  const good = { line: 2, email: "First@example.test", fields: { annualLeaveHours: "22" } };
+  const { handlers: forbidden } = employeeImportFixture("manager");
+  await assert.rejects(forbidden.previewEmployeeImport(employeeImportRequest([good])), /只有管理員/);
+  await assert.rejects(forbidden.saveEmployeeImport(employeeImportRequest([good], "a".repeat(64))), /只有管理員/);
+  await assert.rejects(handlers.previewEmployeeImport(employeeImportRequest(Array(201).fill(good))), { code: "invalid-argument" });
+  await assert.rejects(handlers.saveEmployeeImport(employeeImportRequest([good])), { code: "invalid-argument" });
+
+  db.documents.set("users/duplicate", { email: "AMBIGUOUS@example.test" });
+  db.documents.set("users/ambiguous", { email: "ambiguous@example.test" });
+  const badRows = [
+    good,
+    { ...good, line: 3, email: "first@example.test" },
+    { line: 4, email: "absent@example.test", fields: {} },
+    { line: 5, email: "ambiguous@example.test", fields: {} },
+    { line: 6, email: "second@example.test", userId: "u1", fields: {} },
+    { line: 7, email: "admin@example.test", fields: { startDate: "2027/2/29" } },
+    { line: 8, email: "other-admin@example.test", fields: { role: "admin" } }
+  ];
+  const preview = await handlers.previewEmployeeImport(employeeImportRequest(badRows));
+  assert.deepEqual(preview.problems.map(({ line }) => line), [3, 4, 5, 6, 7, 8]);
+  assert.equal(preview.changes[0].line, good.line);
+  assert.equal(preview.version, null);
+  await assert.rejects(handlers.saveEmployeeImport(employeeImportRequest(badRows, "a".repeat(64))), { code: "failed-precondition" });
+  assert.equal(db.documents.get("users/u1").annualLeaveHours, 16);
+  assert.ok(![...db.documents.keys()].some((key) => key.startsWith("auditEvents/")));
+});
+
+test("員工匯入確認拒絕不同操作者、修改後的檔案與預覽後已變動的餘額", async () => {
+  const { db, handlers } = employeeImportFixture();
+  const rows = [
+    { line: 2, email: "first@example.test", fields: { workRegion: "未設定", startDate: "未設定" } },
+    { line: 3, email: "second@example.test", fields: { annualLeaveHours: "20" } }
+  ];
+  const preview = await handlers.previewEmployeeImport(employeeImportRequest(rows));
+  await assert.rejects(
+    handlers.saveEmployeeImport(employeeImportRequest(rows, preview.version, "another-admin")), { code: "failed-precondition" }
+  );
+  const changedRows = [rows[0], { ...rows[1], fields: { annualLeaveHours: "25" } }];
+  await assert.rejects(
+    handlers.saveEmployeeImport(employeeImportRequest(changedRows, preview.version)), { code: "failed-precondition" }
+  );
+  await db.doc("users/u2").set({ annualLeaveHours: 11 }, { merge: true });
+  await assert.rejects(
+    handlers.saveEmployeeImport(employeeImportRequest(rows, preview.version)), { code: "failed-precondition" }
+  );
+  assert.equal(db.documents.get("users/u1").startDate, "2024-06-01");
+  assert.equal(db.documents.get("users/u2").annualLeaveHours, 11);
+  assert.ok(![...db.documents.keys()].some((key) => key.startsWith("auditEvents/")));
+
+  const latest = await handlers.previewEmployeeImport(employeeImportRequest(rows));
+  await handlers.saveEmployeeImport(employeeImportRequest(rows, latest.version));
+  assert.equal(db.documents.get("users/u1").startDate, "");
+  assert.equal(db.documents.get("users/u1").workRegion, "");
+  assert.equal(db.documents.get("users/u2").annualLeaveHours, 20);
+});
+
 function typhoonRefundFixture(overrides = {}) {
   return fakeFirestore({
     "users/u1": { department: "測試部門", workRegion: "north", annualLeaveHours: 44, compensatoryLeaveHours: 20 },

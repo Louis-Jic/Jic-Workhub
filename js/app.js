@@ -316,9 +316,10 @@ export function showToast(message, variant = "primary") {
   item.setAttribute("role", "status");
   item.innerHTML = `
     <div class="d-flex">
-      <div class="toast-body">${message}</div>
+      <div class="toast-body"></div>
       <button type="button" class="btn-close btn-close-white me-2 m-auto" data-bs-dismiss="toast" aria-label="Close"></button>
     </div>`;
+  qs(".toast-body", item).textContent = message;
   host.appendChild(item);
   bootstrap.Toast.getOrCreateInstance(item, { delay: 3200 }).show();
   item.addEventListener("hidden.bs.toast", () => item.remove());

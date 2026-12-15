@@ -5,6 +5,7 @@ const { FieldValue, Timestamp } = require("firebase-admin/firestore");
 const { HttpsError } = require("firebase-functions/v2/https");
 const { calculateHoursExcludingLunch, todayKeyTaipei } = require("../core");
 const { isCalendarDate: isEmploymentDate } = require("./employment");
+const { createEmployeeImportHandlers } = require("./employee-import");
 const { calendarSnapshotState, officialImportPreview, appendHolidayProjection, projectManagedCalendars } = require("./taiwan-holiday-import");
 const { WORK_REGION_LABELS, normalizeWorkRegion } = require("./work-regions");
 const { payableLeaveHours, typhoonLeaveDateHours } = require("./typhoon-leave");
@@ -1167,6 +1168,7 @@ function createAdminHandlers({
   return {
     createEmployeeAccount,
     updateEmployee,
+    ...createEmployeeImportHandlers({ db, profileFor, requireAdmin }),
     reviewHrRequest,
     recalculateOvertimeRequest,
     voidApprovedLeave,

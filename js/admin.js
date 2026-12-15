@@ -1,6 +1,7 @@
 import {
   collection,
   getDocs,
+  getDocsFromServer,
   query,
   where
 } from "https://www.gstatic.com/firebasejs/11.10.0/firebase-firestore.js";
@@ -32,6 +33,8 @@ import { analyzeAttendanceSequence } from "./attendance-sequence.js";
 import { requestManualAttendanceCorrection, validManualAttendanceInput } from "./manual-attendance-dialog.js";
 import { createTaiwanHolidayImportDialog } from "./taiwan-holiday-import-dialog.js";
 import { createTyphoonLeaveRefundDialog } from "./typhoon-leave-refund-dialog.js";
+import { createEmployeeImportDialog } from "./employee-import-dialog.js";
+import { employeeExportCsv, spreadsheetSafeText } from "./employee-transfer-csv.js";
 import { WORK_REGION_LABELS, normalizeWorkRegion, workRegionLabel } from "./work-regions.js";
 import { isBeforeStartDate, normalizeStartDate } from "./employment.js";
 
@@ -494,13 +497,13 @@ function formatAdminLateTime(value) {
   }).format(date);
 }
 
-async function renderEmployees() {
+async function renderEmployees({ fromServer = false } = {}) {
   if (adminProfile.role !== "admin") {
     content.innerHTML = `<div class="alert alert-warning">只有管理員可以維護員工資料。</div>`;
     return;
   }
   const [snap, settings] = await Promise.all([
-    getReviewerDocs("users"),
+    fromServer ? getDocsFromServer(collection(db, "users")) : getReviewerDocs("users"),
     getWorkSettings()
   ]);
   const shifts = normalizeWorkShifts(settings);
@@ -513,13 +516,18 @@ async function renderEmployees() {
     <div class="panel p-3 mb-3">
       <div class="d-flex align-items-center justify-content-between gap-2 flex-wrap mb-3">
         <div>
-          <h2 class="h5 mb-1">建立員工帳號</h2>
-          <div class="muted small">只有管理員可以建立帳號；新帳號預設為一般員工。</div>
+          <h2 class="h5 mb-1">員工資料維護</h2>
+          <div class="muted small">匯出所有員工的基本資料和假別餘額，編輯 CSV 後即可預覽並批次更新。</div>
         </div>
-        <button class="btn btn-primary" type="button" data-bs-toggle="collapse" data-bs-target="#createEmployeePanel" aria-expanded="false" aria-controls="createEmployeePanel">新增員工</button>
+        <div class="d-flex flex-wrap gap-2">
+          <button class="btn btn-outline-secondary" id="employeeExport" type="button">匯出員工資料（CSV）</button>
+          <button class="btn btn-outline-primary" id="employeeImportOpen" type="button">匯入員工資料（CSV）</button>
+          <button class="btn btn-primary" type="button" data-bs-toggle="collapse" data-bs-target="#createEmployeePanel" aria-expanded="false" aria-controls="createEmployeePanel">新增員工</button>
+        </div>
       </div>
       <div class="collapse" id="createEmployeePanel">
         <form id="createEmployeeForm" class="row g-3">
+          <p class="col-12 muted small mb-0">新帳號預設為一般員工。</p>
           <div class="col-md-6">
             <label class="form-label" for="createEmployeeName">姓名</label>
             <input class="form-control" id="createEmployeeName" autocomplete="name" required>
@@ -558,10 +566,11 @@ async function renderEmployees() {
           </div>
         </form>
       </div>
+      <dialog id="employeeImportDialog" class="border-0 rounded-3 p-0 shadow" style="width: min(46rem, calc(100% - 2rem)); max-height: calc(100dvh - 2rem);"></dialog>
     </div>
     <div class="panel p-3">
       <datalist id="departmentOptions">
-        ${departments.map((department) => `<option value="${department}"></option>`).join("")}
+        ${departments.map((department) => `<option value="${escapeHtml(department)}"></option>`).join("")}
       </datalist>
       <div class="employee-filter-bar mb-3">
         <div>
@@ -606,6 +615,7 @@ async function renderEmployees() {
     </div>`;
 
   bindCreateEmployeeForm();
+  bindEmployeeTransfer();
   const applyEmployeeFilters = bindEmployeeFilters(users.length);
 
   content.querySelectorAll("[data-save-user]").forEach((button) => {
@@ -647,6 +657,47 @@ async function renderEmployees() {
     });
   });
   collapseEmployeeDetailsOnMobile();
+}
+
+function bindEmployeeTransfer() {
+  const exportButton = qs("#employeeExport");
+  const importButton = qs("#employeeImportOpen");
+  const openImport = createEmployeeImportDialog({
+    dialog: qs("#employeeImportDialog"),
+    previewImport: (rows) => callSecureFunction("previewEmployeeImport", { rows }),
+    saveImport: (rows, version) => callSecureFunction("saveEmployeeImport", { rows, version }),
+    onSaved: async ({ updated }) => {
+      content.querySelectorAll("[data-save-user]").forEach((button) => { button.disabled = true; });
+      await renderEmployees({ fromServer: true });
+      qs("#employeeImportOpen").focus();
+      showToast(`已更新 ${updated} 位員工的資料`, "success");
+    }
+  });
+  importButton.addEventListener("click", openImport);
+  exportButton.addEventListener("click", async () => {
+    exportButton.disabled = true;
+    try {
+      const snap = await getDocsFromServer(collection(db, "users"));
+      const users = snap.docs
+        .map((item) => ({ ...item.data(), id: item.id }))
+        .sort((a, b) => String(a.name || "").localeCompare(String(b.name || ""), "zh-Hant"));
+      if (!users.length) {
+        showToast("沒有可匯出的員工資料。", "warning");
+        return;
+      }
+      const blob = new Blob([employeeExportCsv(users)], { type: "text/csv;charset=utf-8" });
+      const link = document.createElement("a");
+      const url = URL.createObjectURL(blob);
+      link.href = url;
+      link.download = `員工資料_${todayKey()}.csv`;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (error) {
+      showToast(`匯出失敗：${error.message || "無法讀取最新員工資料。"}`, "danger");
+    } finally {
+      exportButton.disabled = false;
+    }
+  });
 }
 
 function employeeRegionOptions(value = "") {
@@ -865,7 +916,7 @@ async function renderAttendanceReport() {
           <label class="form-label" for="attendanceDepartmentFilter">先選部門</label>
           <select class="form-select" id="attendanceDepartmentFilter">
             <option value="">請選擇部門</option>
-            ${departments.map((department) => `<option value="${department}">${department}</option>`).join("")}
+            ${departments.map((department) => `<option value="${escapeHtml(department)}">${escapeHtml(department)}</option>`).join("")}
           </select>
         </div>
         <div class="col-md-3">
@@ -1036,9 +1087,9 @@ function todayMissingAttendanceHtml({ missingUsers, regionReviewUsers }, today, 
         <div class="table-responsive mt-3"><table class="table align-middle mb-0">
           <thead><tr><th>姓名</th><th>Email</th><th>部門</th><th>角色</th><th>班別</th><th>上班時間</th></tr></thead>
           <tbody>${missingUsers.length ? missingUsers.map((user) => `<tr>
-            <td>${user.name || "-"}</td>
-            <td>${user.email || "-"}</td>
-            <td>${user.department || "未分部門"}</td>
+            <td>${escapeHtml(user.name || "-")}</td>
+            <td>${escapeHtml(user.email || "-")}</td>
+            <td>${escapeHtml(user.department || "未分部門")}</td>
             <td>${roleLabels[user.role] || user.role || "-"}</td>
             <td>${user.shiftName}</td>
             <td>${user.workStart}</td>
@@ -1070,7 +1121,7 @@ function renderAttendanceUserOptions(department, users) {
   userSelect.disabled = false;
   userSelect.innerHTML = `
     <option value="">請選擇人員</option>
-    ${filteredUsers.map((user) => `<option value="${user.id}">${user.name || user.email || user.id} - ${roleLabels[user.role] || user.role || "-"}</option>`).join("")}
+    ${filteredUsers.map((user) => `<option value="${escapeHtml(user.id)}">${escapeHtml(user.name || user.email || user.id)} - ${roleLabels[user.role] || user.role || "-"}</option>`).join("")}
   `;
 }
 
@@ -1146,8 +1197,8 @@ function renderSelectedAttendance(userId, usersById, allAttendanceRows, allLeave
   summaryBody.innerHTML = summaryRows.length ? summaryRows.map((row) => {
     return `<tr>
       <td>${row.date}</td>
-      <td>${row.userName}</td>
-      <td>${row.department}</td>
+      <td>${escapeHtml(row.userName)}</td>
+      <td>${escapeHtml(row.department)}</td>
       <td>${row.shiftName}</td>
       <td>${row.checkInText}</td>
       <td>${row.checkOutText}</td>
@@ -1181,9 +1232,9 @@ function renderSelectedAttendance(userId, usersById, allAttendanceRows, allLeave
       : badge(attendanceRecordStatusForReport(row, user, settings, userApprovedLeaves, sequencesByDate.get(date)));
     return `<tr>
       <td>${fmtDateTime(row.timestamp)}</td>
-      <td>${row.userName || user.name || "-"}</td>
+      <td>${escapeHtml(row.userName || user.name || "-")}</td>
       <td>${roleLabels[user.role] || user.role || "-"}</td>
-      <td>${row.department || user.department || "-"}</td>
+      <td>${escapeHtml(row.department || user.department || "-")}</td>
       <td>${row.shiftName || "-"}</td>
       <td>${row.type === "checkIn" ? "簽到" : "簽退"}</td>
       <td>${statusHtml}</td>
@@ -1742,8 +1793,8 @@ function downloadAttendanceCsv(summaryRows, user, period) {
   const headers = ["日期", "員工", "部門", "班別", "簽到", "簽退", "工時", "遲到分鐘", "早退分鐘", "狀態"];
   const rows = summaryRows.map((row) => [
     row.date,
-    row.userName,
-    row.department,
+    spreadsheetSafeText(row.userName),
+    spreadsheetSafeText(row.department),
     row.shiftName,
     row.checkInText,
     row.checkOutText,

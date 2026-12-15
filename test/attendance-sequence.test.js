@@ -7,6 +7,7 @@ import { validManualAttendanceInput } from "../js/manual-attendance-dialog.js";
 import { findTyphoonDay } from "../js/work-schedule.js";
 import { normalizeWorkRegion } from "../js/work-regions.js";
 import { isBeforeStartDate, normalizeStartDate } from "../js/employment.js";
+import { spreadsheetSafeText } from "../js/employee-transfer-csv.js";
 
 const date = "2026-11-19";
 const at = (time, day = date) => new Date(`${day}T${time}:00+08:00`);
@@ -48,6 +49,7 @@ const report = vm.runInNewContext(
     findTyphoonDay,
     normalizeWorkRegion,
     isBeforeStartDate,
+    spreadsheetSafeText,
     todayKey: () => date,
     leaveTypeLabel: (type) => type,
     adminProfile: { role: "admin" },
