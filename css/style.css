@@ -1193,17 +1193,21 @@ body {
   flex-wrap: wrap;
 }
 
-.is-today .calendar-date-number {
+.calendar-day-label {
   display: inline-flex;
   align-items: center;
-  justify-content: center;
-  flex: none;
-  width: 1.625em;
-  height: 1.625em;
-  border-radius: 50%;
-  background: #bfdbfe;
-  color: #1e3a8a;
-  line-height: 1;
+  gap: 7px;
+}
+
+.calendar-today-label {
+  padding: 2px 5px;
+  border-radius: 4px;
+  background: #eff6ff;
+  color: #1e40af;
+  font-size: .6875rem;
+  font-weight: 700;
+  line-height: 1.2;
+  white-space: nowrap;
 }
 
 .calendar-day-status {
@@ -1437,6 +1441,14 @@ body {
   font-size: 1.35rem;
   font-weight: 700;
   line-height: 1;
+}
+
+.calendar-list-date-meta {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 2px 4px;
 }
 
 .calendar-list-week {

@@ -164,12 +164,16 @@ function renderLeaveCalendar(year, month, monthStart, monthEnd, events, companyE
     const date = new Date(year, month, day);
     const dateKey = calendarDateKey(date);
     const isToday = sameDate(date, new Date());
+    const todayLabel = isToday ? '<span class="calendar-today-label" aria-hidden="true">今天</span>' : "";
     const workDay = workDayInfo(date, dateKey);
     const { isRestDay, isMakeupWorkDay, isWeekendRest } = workDay;
     const dayEvents = events.filter((item) => isEventOnDate(item, date));
     const dayCompanyEvents = companyEvents.filter((item) => isCompanyEventOnDate(item, dateKey));
     cells.push(`<div class="calendar-cell${isToday ? " is-today" : ""}${isRestDay && !isWeekendRest ? " is-rest-day" : ""}${isWeekendRest ? " is-weekend-rest" : ""}${isMakeupWorkDay ? " is-makeup-work-day" : ""}" data-calendar-date="${dateKey}"${isToday ? ' aria-current="date"' : ""}>
-      <div class="calendar-day-heading"><span class="calendar-date-number fw-semibold">${day}</span>${workDayStatusHtml(workDay)}</div>
+      <div class="calendar-day-heading">
+        <span class="calendar-day-label"><span class="fw-semibold">${day}</span>${todayLabel}</span>
+        ${workDayStatusHtml(workDay)}
+      </div>
       ${dayCompanyEvents.map((item) => companyEventHtml(item)).join("")}
       ${dayEvents.map((item) => calendarEventHtml(item)).join("")}
     </div>`);
@@ -177,8 +181,8 @@ function renderLeaveCalendar(year, month, monthStart, monthEnd, events, companyE
     if (dayEvents.length || dayCompanyEvents.length || isToday || isRestDay || isMakeupWorkDay) {
       listItems.push(`<div class="calendar-list-item${isToday ? " is-today" : ""}${isRestDay && !isWeekendRest ? " is-rest-day" : ""}${isWeekendRest ? " is-weekend-rest" : ""}${isMakeupWorkDay ? " is-makeup-work-day" : ""}" data-calendar-date="${dateKey}"${isToday ? ' aria-current="date"' : ""}>
         <div class="calendar-list-date">
-          <span class="calendar-date-number calendar-list-day">${day}</span>
-          <span class="calendar-list-week">${days[date.getDay()]}</span>
+          <span class="calendar-list-day">${day}</span>
+          <div class="calendar-list-date-meta"><span class="calendar-list-week">${days[date.getDay()]}</span>${todayLabel}</div>
         </div>
         <div class="calendar-list-events">
           ${workDayStatusListHtml(workDay)}
