@@ -22,7 +22,7 @@ import {
 import { callSecureFunction } from "./app.js";
 import { acquirePunchLocation } from "./services/geolocation-service.js";
 import { submitPunch } from "./services/attendance-service.js";
-import { findSpecialClosure } from "./work-schedule.js";
+import { findSpecialClosure, findTyphoonDay } from "./work-schedule.js";
 import { explicitCorrectionTime } from "./attendance-exception-time.js";
 import { analyzeAttendanceSequence } from "./attendance-sequence.js";
 
@@ -33,6 +33,9 @@ const settings = await getWorkSettings();
 const workShifts = normalizeWorkShifts(settings);
 const assignedShift = findShift(profile.defaultShiftId);
 const PUNCH_WINDOW_MINUTES = 13;
+const date = todayKey();
+const todayTyphoonDay = findTyphoonDay(date, settings.typhoonDays, profile.workRegion);
+const todayRequiredHours = todayTyphoonDay ? 0 : (assignedShift ? scheduledWorkHours(date, assignedShift) : "-");
 
 qs("#pageContent").innerHTML = `
   <div class="row g-3">
@@ -74,7 +77,7 @@ qs("#pageContent").innerHTML = `
           <dt class="col-5">班別</dt><dd class="col-7" id="shiftSummary">-</dd>
           <dt class="col-5">午休扣除</dt><dd class="col-7">${settings.lunchStart} - ${settings.lunchEnd}</dd>
           <dt class="col-5">標準工時</dt><dd class="col-7">${settings.standardHours} 小時</dd>
-          <dt class="col-5">今日應達</dt><dd class="col-7">${assignedShift ? scheduledWorkHours(todayKey(), assignedShift) : "-"} 小時${todayClosureText()}</dd>
+          <dt class="col-5">今日應達</dt><dd class="col-7">${todayRequiredHours} 小時${todayTyphoonDay ? "（颱風假）" : todayClosureText()}</dd>
         </dl>
       </div>
     </div>
@@ -127,6 +130,7 @@ qs("#pageContent").innerHTML = `
 
 function resolveStatus(type, at, approvedLeaves = [], shiftOverride = null) {
   const dateKey = todayKey(at);
+  if (findTyphoonDay(dateKey, settings.typhoonDays, profile.workRegion)) return "normal";
   const shift = shiftOverride || getAssignedShift();
   const lunchStart = timeToDate(dateKey, settings.lunchStart || "12:00");
   const lunchEnd = timeToDate(dateKey, settings.lunchEnd || "13:00");
@@ -432,11 +436,21 @@ function updateActionState(rows) {
   }
 
   const now = new Date();
+  const typhoonDay = findTyphoonDay(todayKey(now), settings.typhoonDays, profile.workRegion);
   const todayWindow = attendancePunchWindow(now, assignedShift);
   if (!canPunchOutsideWindow() && (now < todayWindow.openAt || now > todayWindow.closeAt)) {
     hint.className = "alert alert-warning py-2 mb-3";
-    hint.textContent = `目前非打卡開放時間。今日開放時間為 ${punchWindowText(now, assignedShift)}。`;
+    const schedule = typhoonDay ? "今日為颱風假，無須出勤。" : "目前非打卡開放時間。";
+    hint.textContent = `${schedule}今日打卡開放時間為 ${punchWindowText(now, assignedShift)}。`;
     checkInBtn.disabled = true;
+    checkOutBtn.disabled = true;
+    return;
+  }
+
+  if (typhoonDay && !lastRecord) {
+    hint.className = "alert alert-info py-2 mb-3";
+    hint.textContent = "今日為颱風假，無須出勤。如有實際出勤，可使用上班簽到。";
+    checkInBtn.disabled = false;
     checkOutBtn.disabled = true;
     return;
   }

@@ -34,5 +34,5 @@ test("請假表單提供整天模式與獨立日期欄位", () => {
   assert.match(source, /id="leaveStartDate"/);
   assert.match(source, /id="leaveEndDate"/);
   assert.match(source, /effectiveShiftEnd\(endDate\)/);
-  assert.match(html, /leave\.js\?v=20261014-2/);
+  assert.match(html, /leave\.js\?v=20261215-2/);
 });

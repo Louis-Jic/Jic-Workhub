@@ -1,10 +1,12 @@
 "use strict";
 
 const { getAuth } = require("firebase-admin/auth");
-const { FieldValue } = require("firebase-admin/firestore");
+const { FieldValue, Timestamp } = require("firebase-admin/firestore");
 const { HttpsError } = require("firebase-functions/v2/https");
-const { calculateHoursExcludingLunch } = require("../core");
+const { calculateHoursExcludingLunch, todayKeyTaipei } = require("../core");
 const { calendarSnapshotState, officialImportPreview, appendHolidayProjection, projectManagedCalendars } = require("./taiwan-holiday-import");
+const { WORK_REGION_LABELS, normalizeWorkRegion } = require("./work-regions");
+const { payableLeaveHours, typhoonLeaveDateHours } = require("./typhoon-leave");
 
 const ROLES = new Set(["employee", "manager", "admin"]);
 const WORK_MODES = new Set(["office", "field"]);
@@ -55,6 +57,15 @@ function timeMinutes(value) {
   return hour * 60 + minute;
 }
 
+function employeeRegionFields(data) {
+  const region = data?.workRegion;
+  if (region === undefined) return {};
+  if (region !== "" && !normalizeWorkRegion(region)) {
+    throw new HttpsError("invalid-argument", "地區必須為北部、中部、南部或未設定。");
+  }
+  return { workRegion: region };
+}
+
 function publicUserState(user) {
   if (!user) return null;
   return {
@@ -65,11 +76,91 @@ function publicUserState(user) {
     proxyUserId: user.proxyUserId || "",
     defaultShiftId: user.defaultShiftId || "",
     workMode: WORK_MODES.has(user.workMode) ? user.workMode : "office",
+    workRegion: normalizeWorkRegion(user.workRegion),
     attendanceRequired: user.attendanceRequired !== false,
     annualLeaveHours: Number(user.annualLeaveHours || 0),
     compensatoryLeaveHours: Number(user.compensatoryLeaveHours || 0),
     isActive: user.isActive !== false
   };
+}
+
+function paidLeaveBalanceField(type) {
+  if (type === "annual") return "annualLeaveHours";
+  if (type === "compensatory") return "compensatoryLeaveHours";
+  return "";
+}
+
+function leaveTimestamp(value) {
+  if (!value) return null;
+  const date = typeof value.toDate === "function" ? value.toDate() : new Date(value);
+  return Number.isFinite(date.getTime()) ? date : null;
+}
+
+function hourHundredths(hours) {
+  if (typeof hours !== "number" || !Number.isFinite(hours) || hours <= 0) return null;
+  const hundredths = Math.round(hours * 100);
+  if (!Number.isSafeInteger(hundredths) || hundredths < 1
+    || Math.abs(hours * 100 - hundredths) > 0.000001) return null;
+  return hundredths;
+}
+
+function leaveRefundBalance(leave) {
+  const original = Math.round(wholeHours(leave.hours) * 100);
+  const refunds = leave.typhoonRefunds ?? [];
+  if (!Array.isArray(refunds)) {
+    throw new HttpsError("failed-precondition", "既有颱風假退回紀錄的格式不正確，請先查核假單。");
+  }
+  const dates = new Set();
+  let refunded = 0;
+  for (const item of refunds) {
+    const hundredths = hourHundredths(item?.hours);
+    if (hundredths === null || !isCalendarDate(item?.date) || dates.has(item.date)) {
+      throw new HttpsError("failed-precondition", "既有颱風假退回日期或時數有誤，請先查核假單。");
+    }
+    dates.add(item.date);
+    refunded += hundredths;
+  }
+  if (refunded > original) {
+    throw new HttpsError("failed-precondition", "既有退回時數超過原核准時數，請先查核假單。");
+  }
+  return { original, refunded, remaining: original - refunded, refunds, dates };
+}
+
+function refundableTyphoonDates(leave, employee, settings, balance) {
+  const excluded = new Set(Array.isArray(leave.typhoonExcludedDates) ? leave.typhoonExcludedDates : []);
+  const candidates = typhoonLeaveDateHours(leave, employee, settings).filter(({ date }) => (
+    !excluded.has(date) && !balance.dates.has(date)
+  ));
+  if (balance.remaining === 0 || !candidates.length) return [];
+
+  const start = leaveTimestamp(leave.startTime);
+  const end = leaveTimestamp(leave.endTime);
+  if (!start || !end || end <= start) return [];
+  const firstDate = todayKeyTaipei(start);
+  const lastDate = todayKeyTaipei(new Date(end.getTime() - 1));
+  if (firstDate !== lastDate) {
+    const scheduled = payableLeaveHours(leave, employee, settings, excluded);
+    if (scheduled === null) {
+      throw new HttpsError("failed-precondition", "假單跨越期間過長，無法判定每天原扣時數。請先查核原假單。");
+    }
+    if (Math.round(scheduled * 100) !== balance.original) {
+      throw new HttpsError("failed-precondition", "原核准時數與各日班別及休假設定不符，無法確認這天原本扣了多少時數。請先查核原假單。");
+    }
+  }
+
+  return candidates.map(({ date, hours }) => ({
+    date,
+    maxHours: Math.min(balance.remaining, Math.floor(hours * 100 + 0.000001)) / 100
+  })).filter(({ maxHours }) => maxHours > 0);
+}
+
+function paidLeaveBalanceAfterRefund(employee, field, refund) {
+  const value = employee[field] ?? 0;
+  const balance = typeof value === "number" || (typeof value === "string" && value.trim() !== "") ? Number(value) : NaN;
+  if (!Number.isFinite(balance) || balance < 0) {
+    throw new HttpsError("failed-precondition", "員工假別餘額格式有誤，請先查核餘額。");
+  }
+  return balance + refund;
 }
 
 function createAdminHandlers({
@@ -81,6 +172,7 @@ function createAdminHandlers({
   requireReviewer,
   rebuildAttendanceDaily,
   rebuildPunchGuard,
+  getAuthClient = getAuth,
   loadTaiwanHolidays = (year) => require("./taiwan-holiday-source").loadTaiwanHolidays(year)
 }) {
   async function relatedUserName(userId) {
@@ -95,6 +187,7 @@ function createAdminHandlers({
     const name = cleanText(request.data?.name, 120);
     const department = cleanText(request.data?.department, 120);
     const workMode = cleanText(request.data?.workMode, 20) || "office";
+    const regionFields = employeeRegionFields(request.data);
     const attendanceRequired = request.data?.attendanceRequired !== false;
     const email = cleanText(request.data?.email, 320).toLowerCase();
     const password = String(request.data?.password || "");
@@ -106,7 +199,7 @@ function createAdminHandlers({
       throw new HttpsError("invalid-argument", "初始密碼至少需要 8 個字元。");
     }
 
-    const auth = getAuth();
+    const auth = getAuthClient();
     let authUser;
     try {
       authUser = await auth.createUser({
@@ -123,6 +216,7 @@ function createAdminHandlers({
         department,
         role: "employee",
         workMode,
+        ...regionFields,
         attendanceRequired,
         annualLeaveHours: 56,
         compensatoryLeaveHours: 0,
@@ -142,7 +236,8 @@ function createAdminHandlers({
     await audit("employee.created", admin, {
       targetUserId: authUser.uid,
       department,
-      email
+      email,
+      ...regionFields
     });
     return { userId: authUser.uid };
   }
@@ -159,6 +254,7 @@ function createAdminHandlers({
     const name = cleanText(request.data?.name, 120);
     const department = cleanText(request.data?.department, 120);
     const workMode = cleanText(request.data?.workMode, 20) || "office";
+    const regionFields = employeeRegionFields(request.data);
     const attendanceRequired = request.data?.attendanceRequired !== false;
     if (!name || !department || !ROLES.has(role) || !WORK_MODES.has(workMode)) {
       throw new HttpsError("invalid-argument", "姓名、部門或角色設定不正確。");
@@ -177,6 +273,7 @@ function createAdminHandlers({
       department,
       role,
       workMode,
+      ...regionFields,
       attendanceRequired,
       managerId,
       managerName: await relatedUserName(managerId),
@@ -190,7 +287,7 @@ function createAdminHandlers({
       updatedAt: FieldValue.serverTimestamp()
     };
 
-    const auth = getAuth();
+    const auth = getAuthClient();
     const oldAuthUser = await auth.getUser(userId);
     try {
       await auth.updateUser(userId, { displayName: name, disabled: !isActive });
@@ -246,6 +343,7 @@ function createAdminHandlers({
       if (!userSnap.exists) throw new HttpsError("not-found", "找不到員工資料。");
       const data = currentSnap.data();
       let hours = finiteNumber(data.hours, "時數", 0.01, 24 * 31);
+      let typhoonExcludedDates = [];
       if (collectionName === "overtimeRequests") {
         hours = calculateHoursExcludingLunch(data.startTime, data.endTime, workSettings);
         if (hours < 1) {
@@ -254,6 +352,18 @@ function createAdminHandlers({
       }
       if (status === "approved" && collectionName === "leaveRequests") {
         wholeHours(hours);
+        const employeeProfile = userSnap.data();
+        const workSettingsSnap = await transaction.get(db.doc("workSettings/default"));
+        const leaveSettings = workSettingsSnap.exists ? workSettingsSnap.data() : {};
+        const region = normalizeWorkRegion(employeeProfile.workRegion);
+        const typhoonDays = typhoonLeaveDateHours(data, employeeProfile, leaveSettings, { anyRegion: !region });
+        if (typhoonDays.length && !region) {
+          throw new HttpsError("failed-precondition", "假單涵蓋已設定分區颱風假的日期。請先確認員工地區，再審核這張假單。");
+        }
+        typhoonExcludedDates = typhoonDays.map(({ date }) => date);
+        if (typhoonExcludedDates.length && payableLeaveHours(data, employeeProfile, leaveSettings, typhoonExcludedDates) !== hours) {
+          throw new HttpsError("failed-precondition", "這張假單的時數已受颱風假影響。請駁回後由員工依更新後的日期重送。");
+        }
         const field = data.leaveType === "annual"
           ? "annualLeaveHours"
           : data.leaveType === "compensatory"
@@ -270,6 +380,7 @@ function createAdminHandlers({
       }
       transaction.update(requestRef, {
         status,
+        ...(typhoonExcludedDates.length ? { typhoonExcludedDates } : {}),
         ...(collectionName === "overtimeRequests" ? {
           hours,
           lunchDeducted: true,
@@ -366,7 +477,9 @@ function createAdminHandlers({
     requireAdmin(admin);
     const requestId = cleanText(request.data?.requestId, 128);
     const reason = cleanText(request.data?.reason, 1000);
-    if (!requestId || !reason) throw new HttpsError("invalid-argument", "假單與作廢原因都是必填。");
+    if (!requestId || requestId.includes("/") || !reason) {
+      throw new HttpsError("invalid-argument", "請提供有效的假單編號及作廢原因。");
+    }
     const requestRef = db.doc(`leaveRequests/${requestId}`);
     let result;
     let employee;
@@ -381,12 +494,9 @@ function createAdminHandlers({
       const userSnap = await transaction.get(userRef);
       if (!userSnap.exists) throw new HttpsError("not-found", "找不到員工資料。");
       employee = { id: userSnap.id, ...userSnap.data() };
-      const field = leave.leaveType === "annual"
-        ? "annualLeaveHours"
-        : leave.leaveType === "compensatory"
-          ? "compensatoryLeaveHours"
-          : "";
-      const refundedHours = field ? wholeHours(leave.hours) : 0;
+      const field = paidLeaveBalanceField(leave.leaveType);
+      const refundedHours = field ? leaveRefundBalance(leave).remaining / 100 : 0;
+      const nextBalance = refundedHours ? paidLeaveBalanceAfterRefund(employee, field, refundedHours) : null;
       transaction.update(requestRef, {
         status: "voided",
         voidReason: reason,
@@ -397,9 +507,9 @@ function createAdminHandlers({
         refundedLeaveType: field ? leave.leaveType : "",
         updatedAt: FieldValue.serverTimestamp()
       });
-      if (field) {
+      if (refundedHours) {
         transaction.update(userRef, {
-          [field]: FieldValue.increment(refundedHours),
+          [field]: nextBalance,
           updatedAt: FieldValue.serverTimestamp()
         });
       }
@@ -413,6 +523,110 @@ function createAdminHandlers({
       ...result
     });
     return result;
+  }
+
+  function typhoonRefundRequestRef(request) {
+    const requestId = cleanText(request.data?.requestId, 128);
+    if (!requestId || requestId.includes("/")) {
+      throw new HttpsError("invalid-argument", "請提供有效的假單編號。");
+    }
+    return db.doc(`leaveRequests/${requestId}`);
+  }
+
+  async function readTyphoonRefund(transaction, requestRef) {
+    const requestSnap = await transaction.get(requestRef);
+    if (!requestSnap.exists) throw new HttpsError("not-found", "找不到這張假單。");
+    const leave = requestSnap.data();
+    const field = paidLeaveBalanceField(leave.leaveType);
+    if (leave.status !== "approved" || !field) {
+      throw new HttpsError("failed-precondition", "只有已核准且原本有扣餘額的特休或補休，可以執行颱風假退回。");
+    }
+    if (typeof leave.userId !== "string" || !leave.userId || leave.userId.includes("/")) {
+      throw new HttpsError("failed-precondition", "假單缺少有效的員工資料。");
+    }
+    const userRef = db.doc(`users/${leave.userId}`);
+    const userSnap = await transaction.get(userRef);
+    if (!userSnap.exists) throw new HttpsError("not-found", "找不到員工資料。");
+    const settingsSnap = await transaction.get(db.doc("workSettings/default"));
+    const settings = settingsSnap.exists ? settingsSnap.data() : {};
+    const employee = userSnap.data();
+    const balance = leaveRefundBalance(leave);
+    const dates = refundableTyphoonDates(leave, employee, settings, balance);
+    return { leave, field, userRef, employee, balance, dates };
+  }
+
+  async function previewTyphoonLeaveRefund(request) {
+    const admin = await profileFor(request.auth.uid);
+    requireAdmin(admin);
+    const requestRef = typhoonRefundRequestRef(request);
+    return db.runTransaction(async (transaction) => {
+      const { leave, balance, dates } = await readTyphoonRefund(transaction, requestRef);
+      return {
+        requestId: requestRef.id,
+        leaveType: leave.leaveType,
+        originalHours: balance.original / 100,
+        refundedHours: balance.refunded / 100,
+        remainingHours: balance.remaining / 100,
+        dates,
+        refunds: balance.refunds.map((item) => ({ ...item, refundedAt: leaveTimestamp(item.refundedAt)?.toISOString() || null }))
+      };
+    }, { readOnly: true });
+  }
+
+  async function refundTyphoonLeave(request) {
+    const admin = await profileFor(request.auth.uid);
+    requireAdmin(admin);
+    const requestRef = typhoonRefundRequestRef(request);
+    const date = request.data?.date;
+    const refund = hourHundredths(request.data?.hours);
+    const reason = cleanText(request.data?.reason, 1000);
+    if (!isCalendarDate(date) || refund === null || !reason) {
+      throw new HttpsError("invalid-argument", "請提供有效的日期、最多兩位小數的正數時數及退回原因。");
+    }
+    const hours = refund / 100;
+    const auditRef = db.collection("auditEvents").doc();
+    return db.runTransaction(async (transaction) => {
+      const { leave, field, userRef, employee, balance, dates } = await readTyphoonRefund(transaction, requestRef);
+      if (balance.dates.has(date)) {
+        throw new HttpsError("failed-precondition", "這張假單在這一天已經退回過時數。");
+      }
+      const eligible = dates.find((row) => row.date === date);
+      if (!eligible) {
+        throw new HttpsError("failed-precondition", "這一天沒有可退回的颱風假時數，請重新預覽並確認員工地區及原假單日期。");
+      }
+      if (refund > Math.round(eligible.maxHours * 100)) {
+        throw new HttpsError("failed-precondition", `這一天最多可退回 ${eligible.maxHours} 小時。`);
+      }
+
+      const actorName = admin.name || admin.email || "";
+      const entry = { date, hours, reason, actorId: admin.id, actorName, refundedAt: Timestamp.now() };
+      const refundedHours = (balance.refunded + refund) / 100;
+      const remainingHours = (balance.remaining - refund) / 100;
+      const department = employee.department || leave.department || admin.department || "";
+      const nextBalance = paidLeaveBalanceAfterRefund(employee, field, hours);
+      transaction.update(requestRef, {
+        typhoonRefunds: [...balance.refunds, entry],
+        updatedAt: FieldValue.serverTimestamp()
+      });
+      transaction.update(userRef, {
+        [field]: nextBalance,
+        updatedAt: FieldValue.serverTimestamp()
+      });
+      transaction.create(auditRef, {
+        action: "leave_request.typhoon_refunded",
+        actorId: admin.id,
+        actorName,
+        department,
+        targetUserId: userRef.id,
+        details: {
+          requestId: requestRef.id, leaveType: leave.leaveType, date, hours, reason,
+          workRegion: normalizeWorkRegion(employee.workRegion),
+          originalHours: balance.original / 100, refundedHours, remainingHours
+        },
+        createdAt: FieldValue.serverTimestamp()
+      });
+      return { date, hours, refundedHours, remainingHours, leaveType: leave.leaveType };
+    });
   }
 
   async function voidApprovedOvertime(request) {
@@ -651,6 +865,27 @@ function createAdminHandlers({
     return { date, time, reason: cleanText(item?.reason, 200) };
   }
 
+  function normalizeTyphoonDays(items, year) {
+    if (!Array.isArray(items) || items.length > 366) {
+      throw new HttpsError("invalid-argument", "颱風假設定格式不正確。");
+    }
+    const allowedRegions = Object.keys(WORK_REGION_LABELS);
+    const dates = new Set();
+    return items.map((item) => {
+      const date = item?.date;
+      const name = cleanText(item?.name, 120);
+      const selected = item?.regions;
+      if (!isCalendarDate(date) || !date.startsWith(`${year}-`) || dates.has(date) || !name) {
+        throw new HttpsError("invalid-argument", "颱風假日期須屬於所選年度、不得重複，且須填寫名稱。");
+      }
+      if (!Array.isArray(selected) || !selected.length || selected.some((region) => !normalizeWorkRegion(region))) {
+        throw new HttpsError("invalid-argument", "颱風假須選擇北部、中部或南部。");
+      }
+      dates.add(date);
+      return { date, name, regions: allowedRegions.filter((region) => selected.includes(region)) };
+    }).sort((a, b) => a.date.localeCompare(b.date));
+  }
+
   async function readCalendar(transaction, year, includeManagedYears = false) {
     const yearRef = db.doc(`calendarYears/${year}`);
     const settingsRef = db.doc("workSettings/default");
@@ -676,12 +911,14 @@ function createAdminHandlers({
     }
   }
 
-  function persistCalendar(transaction, snapshot, admin, days, specialClosures, auditRef, action, details = {}, importedAdditions = null) {
+  function persistCalendar(transaction, snapshot, admin, entries, auditRef, action, details = {}, importedAdditions = null) {
     const { calendar, yearRef, yearSnap, settingsRef, settingsSnap } = snapshot;
+    const { days, specialClosures, typhoonDays } = entries;
     const payload = {
       year: calendar.year,
       days,
       specialClosures,
+      typhoonDays,
       updatedBy: admin.id,
       updatedAt: FieldValue.serverTimestamp()
     };
@@ -692,7 +929,7 @@ function createAdminHandlers({
       ? appendHolidayProjection(settings, importedAdditions)
       : projectManagedCalendars(settings, [
         ...snapshot.managedCalendars.filter((item) => item.year !== calendar.year),
-        { year: calendar.year, days, specialClosures }
+        { year: calendar.year, days, specialClosures, typhoonDays }
       ]);
     const projection = {
       ...calendarProjection,
@@ -712,6 +949,7 @@ function createAdminHandlers({
         migratedLegacy: !yearSnap.exists && calendar.migrated,
         dayCount: days.length,
         closureCount: specialClosures.length,
+        typhoonDayCount: typhoonDays.length,
         ...details
       },
       createdAt: FieldValue.serverTimestamp()
@@ -735,12 +973,15 @@ function createAdminHandlers({
       .slice(0, 100).map((item) => normalizeCalendarClosure(item, year)).map((item) => [item.date, item]));
     const days = [...dayMap.values()].sort((a, b) => a.date.localeCompare(b.date));
     const specialClosures = [...closureMap.values()].sort((a, b) => a.date.localeCompare(b.date));
+    const typhoonDays = Object.hasOwn(input, "typhoonDays") ? normalizeTyphoonDays(input.typhoonDays, year) : null;
     const auditRef = db.collection("auditEvents").doc();
     await db.runTransaction(async (transaction) => {
       const snapshot = await readCalendar(transaction, year, true);
       // The optional revision keeps existing callers compatible; the current UI always supplies it.
       if (Object.hasOwn(input, "revision")) assertCalendarRevision(input.revision, snapshot.calendar.revision);
-      persistCalendar(transaction, snapshot, admin, days, specialClosures, auditRef, "annual_calendar.updated");
+      persistCalendar(transaction, snapshot, admin, {
+        days, specialClosures, typhoonDays: typhoonDays ?? snapshot.calendar.typhoonDays
+      }, auditRef, "annual_calendar.updated");
     });
     return { success: true, ...await currentCalendar(year) };
   }
@@ -817,7 +1058,7 @@ function createAdminHandlers({
       if (!selected.length) return;
       const days = [...snapshot.calendar.days, ...selected].sort((a, b) => a.date.localeCompare(b.date));
       // Company closures, makeup days and existing names are retained exactly as previewed.
-      persistCalendar(transaction, snapshot, admin, days, snapshot.calendar.specialClosures, auditRef,
+      persistCalendar(transaction, snapshot, admin, { ...snapshot.calendar, days }, auditRef,
         "annual_calendar.official_holidays_imported", { sourceUrl: source.sourceUrl, addedDates: selected.map((item) => item.date) }, selected);
     });
     return { ...await currentCalendar(year), addedCount: selected.length };
@@ -917,6 +1158,8 @@ function createAdminHandlers({
     reviewHrRequest,
     recalculateOvertimeRequest,
     voidApprovedLeave,
+    previewTyphoonLeaveRefund,
+    refundTyphoonLeave,
     voidApprovedOvertime,
     saveWorkSettings,
     getAnnualCalendar,

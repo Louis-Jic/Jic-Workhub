@@ -1,6 +1,6 @@
 "use strict";
 
-const { effectiveWorkEnd, isRestDay, taipeiDateTime, todayKeyTaipei } = require("../core");
+const { effectiveWorkEnd, findTyphoonDay, isRestDay, taipeiDateTime, todayKeyTaipei } = require("../core");
 
 function recentDates(now, days = 31) {
   const today = todayKeyTaipei(now);
@@ -60,7 +60,9 @@ function validateCorrectionInsertion(rows, { date, time, type, now = new Date() 
 }
 
 function selectMissingAttendanceCandidates({ dates, now, employee, settings, shift, attendance, leaves, leaveCoversShift }) {
-  return dates.filter((date) => !isRestDay(date, settings)).flatMap((date) => {
+  return dates.flatMap((date) => {
+    const regionalTyphoonDay = findTyphoonDay(date, settings.typhoonDays, employee.workRegion);
+    if (!regionalTyphoonDay && isRestDay(date, settings)) return [];
     const dayRows = attendance.filter((row) => row.date === date);
     const state = attendanceState(dayRows);
     if (state.invalidCount) return [];
@@ -70,6 +72,7 @@ function selectMissingAttendanceCandidates({ dates, now, employee, settings, shi
       const dueAt = new Date(taipeiDateTime(date, workEnd).getTime() + Number(settings.punchWindowMinutes || 13) * 60000);
       return now >= dueAt ? [{ date, missingType: "checkOut", shiftName: shift.name, workStart: shift.workStart, workEnd }] : [];
     }
+    if (regionalTyphoonDay) return [];
     const dueAt = new Date(taipeiDateTime(date, shift.workStart).getTime() + Number(settings.lateGraceMinutes || 0) * 60000);
     return !hasCheckIn && now >= dueAt && !leaveCoversShift(leaves, employee.id, date, shift)
       ? [{ date, missingType: "checkIn", shiftName: shift.name, workStart: shift.workStart, workEnd }]

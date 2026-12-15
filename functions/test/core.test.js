@@ -28,6 +28,20 @@ test("Taipei date keys do not depend on server timezone", () => {
   assert.equal(taipeiDateTime("2026-07-23", "09:00").toISOString(), "2026-07-23T01:00:00.000Z");
 });
 
+test("區域颱風假只對適用地區優先於補班日", () => {
+  const date = "2026-10-17";
+  const settings = {
+    makeupWorkDates: [date],
+    typhoonDays: [{ date, name: "颱風假", regions: ["north", "south"] }]
+  };
+  assert.equal(isRestDay(date, settings, "north"), true);
+  assert.equal(isRestDay(date, settings, "south"), true);
+  assert.equal(isRestDay(date, settings, "central"), false);
+  assert.equal(isRestDay(date, settings, ""), false);
+  assert.equal(isRestDay(date, settings), false);
+  assert.equal(isRestDay("2026-10-16", settings, "north"), false);
+});
+
 test("location is accepted only when accuracy and radius both pass", () => {
   const site = { id: "hq", name: "總公司", latitude: 25.033, longitude: 121.5654, radiusM: 150, maxAccuracyM: 100, active: true };
   const accepted = decideLocation({ latitude: 25.0331, longitude: 121.5655, accuracy: 20 }, [site], []);

@@ -41,6 +41,25 @@ test("到期後顯示缺卡候選；排除指定休假日", () => {
   assert.deepEqual(candidates, [{ date: "2026-10-14", missingType: "checkIn", shiftName: "日班", workStart: "09:00", workEnd: "18:00" }]);
 });
 
+test("颱風假不列未簽到，且已有簽到仍能補登實際簽退", () => {
+  const date = "2026-10-13";
+  const input = {
+    dates: [date], now: new Date(`${date}T18:14:00+08:00`), shift,
+    settings: { ...settings, typhoonDays: [{ date, name: "颱風假", regions: ["north"] }] },
+    attendance: [], leaves: [], leaveCoversShift
+  };
+  const forRegion = (workRegion, attendance = []) => selectMissingAttendanceCandidates({
+    ...input, attendance, employee: { id: "u1", workRegion }
+  }).map((item) => item.missingType);
+  const actualCheckIn = punch(date, "checkIn", "10:00");
+  assert.deepEqual(forRegion("north"), []);
+  assert.deepEqual(forRegion("central"), ["checkIn"]);
+  assert.deepEqual(forRegion(""), ["checkIn"]);
+  assert.deepEqual(forRegion("north", [actualCheckIn]), ["checkOut"]);
+  assert.deepEqual(forRegion("north", [actualCheckIn, punch(date, "checkOut", "11:00")]), []);
+  assert.equal(actualCheckIn.timestamp.toISOString(), "2026-10-13T02:00:00.000Z");
+});
+
 test("已有簽到但漏簽退，於下班打卡時段結束後提供獨立申請", () => {
   const input = {
     dates: ["2026-10-02"], employee, settings: { ...settings, punchWindowMinutes: 13 }, shift,

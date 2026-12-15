@@ -302,6 +302,63 @@ test("手動儲存仍重建全部managed年份投影，並支援revision防舊�
   assert.equal(typeof saved.revision, "string");
 });
 
+test("分區颱風假與同日補班、提早下班並存，舊版手動儲存可保留", async () => {
+  const date = "2026-07-11";
+  const makeup = { date, name: "公司補班", type: "makeup_workday" };
+  const closure = { date, time: "16:00", reason: "提早結束" };
+  const laterTyphoon = { date: "2027-08-20", name: "次年停班", regions: ["south"] };
+  const { db, handlers } = setup({
+    "calendarYears/2026": { days: [makeup], specialClosures: [closure] },
+    "calendarYears/2027": { days: [], specialClosures: [] },
+    "workSettings/default": { typhoonDays: [laterTyphoon] }
+  }, source([]));
+  const entries = { year: 2026, days: [makeup], specialClosures: [closure] };
+  const saved = await handlers.saveAnnualCalendar(call({ ...entries, typhoonDays: [
+    { date, name: "分區停班", regions: ["central", "north", "central"] }
+  ] }));
+  const rule = { date, name: "分區停班", regions: ["north", "central"] };
+  assert.deepEqual(saved.days, [makeup]);
+  assert.deepEqual(saved.specialClosures, [closure]);
+  assert.deepEqual(saved.typhoonDays, [rule]);
+  const afterOldClient = await handlers.saveAnnualCalendar(call(entries));
+  assert.deepEqual(afterOldClient.typhoonDays, [rule]);
+  const settings = db.documents.get("workSettings/default");
+  assert.deepEqual(settings.typhoonDays, [rule, laterTyphoon]);
+  assert.deepEqual(settings.holidayDates, []);
+  assert.deepEqual(settings.makeupWorkDates, [date]);
+  await handlers.saveAnnualCalendar(call({ ...entries, typhoonDays: [] }));
+  assert.deepEqual(db.documents.get("workSettings/default").typhoonDays, [laterTyphoon]);
+  assert.deepEqual(db.documents.get("calendarYears/2026").specialClosures, [closure]);
+});
+
+test("颱風假拒絕無地區、非公司地區、跨年度與重複日期", async () => {
+  const { db, handlers } = setup({}, source([]));
+  const rule = { date: "2026-07-11", name: "分區停班", regions: ["north"] };
+  for (const typhoonDays of [null, [{ ...rule, regions: [] }], [{ ...rule, regions: ["east"] }],
+    [{ ...rule, date: "2027-07-11" }], [rule, { ...rule, regions: ["central"] }]]) {
+    await assert.rejects(() => handlers.saveAnnualCalendar(call({ year: 2026, typhoonDays })),
+      (error) => error.code === "invalid-argument");
+  }
+  assert.equal(db.writes.length, 0);
+});
+
+test("官方匯入預覽顯示同日的分區颱風假，確認新增其他日期時仍保留分區設定", async () => {
+  const rule = { date: "2026-10-10", name: "分區停班", regions: ["central"] };
+  const nextYearRule = { date: "2027-08-20", name: "次年停班", regions: ["south"] };
+  const holiday = officialDay("2026-02-28", "和平紀念日");
+  const { db, handlers } = setup({
+    "calendarYears/2026": { days: [], specialClosures: [], typhoonDays: [rule] },
+    "workSettings/default": { typhoonDays: [rule, nextYearRule] }
+  }, source([holiday, officialDay(rule.date, "國慶日")]));
+  const preview = await handlers.previewTaiwanHolidayImport(call({ year: 2026 }));
+  assert.deepEqual(preview.conflicts, [{ date: rule.date, name: "國慶日", existingTyphoon: rule }]);
+  assert.deepEqual(preview.additions, [holiday]);
+  const saved = await handlers.saveTaiwanHolidayImport(call({ year: 2026, revision: preview.revision, additions: preview.additions }));
+  assert.deepEqual(saved.days, [holiday]);
+  assert.deepEqual(saved.typhoonDays, [rule]);
+  assert.deepEqual(db.documents.get("workSettings/default").typhoonDays, [rule, nextYearRule]);
+});
+
 test("稽核寫入失敗時年度與投影一起回滾", async () => {
   const { db, handlers } = setup({}, source([officialDay("2026-01-01")]));
   const preview = await handlers.previewTaiwanHolidayImport(call({ year: 2026 }));

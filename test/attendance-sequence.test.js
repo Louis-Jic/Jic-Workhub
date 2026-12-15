@@ -4,6 +4,8 @@ import { readFileSync } from "node:fs";
 import vm from "node:vm";
 import { analyzeAttendanceSequence } from "../js/attendance-sequence.js";
 import { validManualAttendanceInput } from "../js/manual-attendance-dialog.js";
+import { findTyphoonDay } from "../js/work-schedule.js";
+import { normalizeWorkRegion } from "../js/work-regions.js";
 
 const date = "2026-11-19";
 const at = (time, day = date) => new Date(`${day}T${time}:00+08:00`);
@@ -25,12 +27,13 @@ const source = readFileSync(new URL("../js/admin.js", import.meta.url), "utf8");
 let downloadedCsv = "";
 const manualState = { answers: [], prompts: [], writes: [], toasts: [], fail: false };
 const report = vm.runInNewContext(
-  source.slice(source.indexOf("function buildMonthlyAttendanceStats"), source.indexOf("function bindCreateEmployeeForm"))
+  source.slice(source.indexOf("function buildTodayMissingClockInUsers"), source.indexOf("function renderAttendanceUserOptions"))
+    + source.slice(source.indexOf("function buildMonthlyAttendanceStats"), source.indexOf("function bindCreateEmployeeForm"))
     + source.slice(source.indexOf("function buildAttendancePrintRows"))
     + `\n({ buildAttendanceSummaryRows, buildMonthlyAttendanceStats, monthlyStatsHtml,
       buildAttendancePrintRows, attendanceRecordStatusForReport, summaryStatusText,
       summaryStatusBadge, manualPunchActionHtml, downloadAttendanceCsv,
-      companyAttendanceWorkbookXml, createManualAttendanceRecord })`,
+      companyAttendanceWorkbookXml, createManualAttendanceRecord, buildTodayMissingClockInUsers })`,
   {
     analyzeAttendanceSequence,
     Date,
@@ -41,7 +44,9 @@ const report = vm.runInNewContext(
       return shifted.toISOString().slice(11, 16);
     },
     findSpecialClosure: () => null,
-    isCompanyRestDay: () => false,
+    findTyphoonDay,
+    normalizeWorkRegion,
+    todayKey: () => date,
     leaveTypeLabel: (type) => type,
     adminProfile: { role: "admin" },
     validManualAttendanceInput,
@@ -64,6 +69,51 @@ const report = vm.runInNewContext(
 function summary(rows = openRows, leaves = [leave]) {
   return report.buildAttendanceSummaryRows(rows, user, settings, leaves)[0];
 }
+
+test("出勤月報與匯出保留颱風日的實際打卡，應出勤與核准請假認列皆為零", () => {
+  const regionUser = { ...user, workRegion: "north" };
+  const regionalSettings = { ...settings, typhoonDays: [{ date, regions: ["north"] }] };
+  const period = { year: 2026, month: 11 };
+  const punches = [punch("checkIn", "10:00"), punch("checkOut", "16:00")];
+  const [row] = report.buildAttendanceSummaryRows(punches, regionUser, regionalSettings, [leave]);
+  assert.equal(row.workHours, 5);
+  assert.equal(row.expectedHours, 0);
+  assert.equal(row.creditedLeaveHours, 0);
+  assert.equal(row.lateMinutes, 0);
+  assert.equal(row.earlyLeaveMinutes, 0);
+  assert.equal(row.status, "typhoon");
+  assert.equal(report.buildMonthlyAttendanceStats([row, { expectedHours: 8, workHours: 5, status: "workTimeNotEnough" }]).shortageHours, 3);
+  const day = report.buildAttendancePrintRows(regionUser, [row], punches, [leave], regionalSettings, period, true)[18];
+  assert.equal(day.workHours, "5");
+  assert.equal(day.leaveHours, "");
+  assert.equal(day.note, "分區颱風假");
+  report.downloadAttendanceCsv([row], regionUser, period);
+  assert.match(downloadedCsv, /分區颱風假/);
+  const [open] = report.buildAttendanceSummaryRows([punches[0]], regionUser, regionalSettings);
+  assert.equal(open.status, "incomplete");
+  assert.equal(open.missingType, "checkOut");
+  assert.match(report.manualPunchActionHtml(open), /補簽退/);
+});
+
+test("颱風日受影響員工不列為未簽到，缺少地區則列為個別確認", () => {
+  const north = { ...user, id: "north", workRegion: "north" };
+  const central = { ...user, id: "central", workRegion: "central" };
+  const regionalSettings = { ...settings, typhoonDays: [{ date, regions: ["north"] }] };
+  const period = { year: 2026, month: 11 };
+  const { missingUsers, regionReviewUsers } = report.buildTodayMissingClockInUsers([north, central, user], [], regionalSettings, date);
+  assert.deepEqual([...missingUsers.map((employee) => employee.id)], ["central"]);
+  assert.deepEqual([...regionReviewUsers.map((employee) => employee.id)], [user.id]);
+  const getRow = (employee) => report.buildAttendanceSummaryRows([], employee, regionalSettings, [leave], period)
+    .find((row) => row.date === date);
+  assert.equal(getRow(north).status, "typhoon");
+  assert.equal(getRow(north).missingType, "");
+  assert.equal(getRow(central).status, "missing");
+  const unresolved = getRow(user);
+  assert.equal(unresolved.status, "regionReview");
+  assert.equal(unresolved.expectedHours, 0);
+  assert.equal(unresolved.creditedLeaveHours, 0);
+  assert.match(report.summaryStatusBadge(unresolved), /需個別確認/);
+});
 
 test("多段出勤最後未配對簽到仍屬漏簽退，保留原始紀錄與已完成工時", () => {
   const result = analyzeAttendanceSequence([openRows[2], openRows[0], openRows[1]]);

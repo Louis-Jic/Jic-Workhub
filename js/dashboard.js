@@ -16,6 +16,8 @@ import {
   timeToDate,
   todayKey
 } from "./app.js";
+import { findTyphoonDay } from "./work-schedule.js";
+import { workRegionLabel } from "./work-regions.js";
 
 mountPageShell("個人儀表板", "今日出勤、假勤與待辦摘要");
 const profile = await requireAuth();
@@ -23,6 +25,7 @@ bindLogout();
 
 const content = qs("#pageContent");
 content.innerHTML = `
+  <div class="alert alert-info" id="personalTyphoonDay" hidden></div>
   <div class="row g-3 mb-4">
     <div class="col-md-3"><div class="panel p-3"><div class="muted">特休剩餘</div><div class="stat-value" id="annualHours">-</div><div class="small muted">小時</div></div></div>
     <div class="col-md-3"><div class="panel p-3"><div class="muted">補休剩餘</div><div class="stat-value" id="compHours">-</div><div class="small muted">小時</div></div></div>
@@ -88,6 +91,13 @@ const [leaveSnap, overtimeSnap, attendanceSnap, workSettings] = await Promise.al
   getWorkSettings()
 ]);
 
+const todayTyphoonDay = findTyphoonDay(todayKey(), workSettings.typhoonDays, profile.workRegion);
+if (todayTyphoonDay) {
+  const notice = qs("#personalTyphoonDay");
+  notice.textContent = `今日為${workRegionLabel(profile.workRegion)}颱風假，無須出勤。`;
+  notice.hidden = false;
+}
+
 const leaveRows = leaveSnap.docs.map((docSnap) => ({ id: docSnap.id, ...docSnap.data() }));
 const attendanceRows = attendanceSnap.docs.map((docSnap) => ({ id: docSnap.id, ...docSnap.data() }));
 qs("#leavePending").textContent = leaveRows.filter((row) => row.status === "pending").length;
@@ -140,7 +150,8 @@ function renderPersonalLateMonth(visibleMonth, allAttendance, allLeaves, setting
   const records = earliestPersonalCheckIns(allAttendance)
     .filter((item) => {
       const date = toDate(item.timestamp);
-      return date >= monthStart && date <= monthEnd;
+      return date >= monthStart && date <= monthEnd
+        && !findTyphoonDay(item.date, settings.typhoonDays, profile.workRegion);
     })
     .map((item) => ({ ...item, ...calculatePersonalLateEvidence(item, approvedLeaves, settings) }))
     .filter((item) => item.lateMinutes > 0)
@@ -198,6 +209,7 @@ function personalAttendanceRecordStatus(record, allLeaves, settings) {
   const actual = toDate(record.timestamp);
   if (Number.isNaN(actual.getTime())) return record.status || "normal";
   const date = record.date || todayKey(actual);
+  if (findTyphoonDay(date, settings.typhoonDays, profile.workRegion)) return "normal";
   const lunchStart = timeToDate(date, settings.lunchStart || "12:00");
   const lunchEnd = timeToDate(date, settings.lunchEnd || "13:00");
   const approvedLeaves = allLeaves.filter((item) => item.status === "approved" && personalLeaveOnDate(item, date));

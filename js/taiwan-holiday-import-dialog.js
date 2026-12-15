@@ -1,3 +1,5 @@
+import { workRegionLabel } from "./work-regions.js";
+
 let nextDialogId = 0;
 
 const DAY_TYPES = Object.freeze({
@@ -163,6 +165,10 @@ export function createTaiwanHolidayImportDialog({ dialog, loadPreview, saveImpor
       }
       if (item.existingClosure) {
         row.append(element("div", "small mt-1 text-break", `現行提早下班：${item.existingClosure.time || "未設定時間"}／${item.existingClosure.reason || "未填原因"}`));
+      }
+      if (item.existingTyphoon) {
+        const regions = (item.existingTyphoon.regions || []).map(workRegionLabel).join("、");
+        row.append(element("div", "small mt-1 text-break", `現行颱風假（${regions}）／${item.existingTyphoon.name || "颱風假"}`));
       }
       row.append(element("div", "small text-success mt-1", "保留現行設定，此日期不匯入。"));
       conflicts.append(row);

@@ -8,7 +8,7 @@ import {
 } from "https://www.gstatic.com/firebasejs/11.10.0/firebase-firestore.js";
 import { db, requireAuth, bindLogout, mountPageShell, qs, badge, fmtDateTime, hoursBetween, showToast, leaveTypes, leaveTypeLabel, getWorkSettings, timeToDate, todayKey, callSecureFunction } from "./app.js";
 import { leavePrintDocumentHtml } from "./leave-print-template.js";
-import { findSpecialClosure } from "./work-schedule.js";
+import { findSpecialClosure, findTyphoonDay } from "./work-schedule.js";
 import { datePart, fullDayRangeValues } from "./leave-range.js";
 
 mountPageShell("請假申請", "建立請假單並追蹤審核狀態");
@@ -298,10 +298,13 @@ function updateLeaveHoursPreview() {
   const { start, end } = selectedLeaveRange();
   const hours = calculateWorkingLeaveHours(start, end);
   const skippedDays = countSkippedRestDays(start, end);
+  const regionalDates = start < end && Array.isArray(settings.typhoonDays) ? settings.typhoonDays
+    .map((row) => row?.date)
+    .filter((date) => todayKey(start) <= date && date <= todayKey(end) && findTyphoonDay(date, settings.typhoonDays, profile.workRegion)) : [];
   const wholeHour = isWholeHourValue(hours);
   preview.className = hours >= 1 && wholeHour ? "alert alert-info py-2" : "alert alert-warning py-2";
   const unitWarning = hours >= 1 && !wholeHour ? "；請假時數必須為整數小時，請調整結束時間" : "";
-  preview.textContent = `預計請假時數：${hours} 小時（${fullDay ? "整天；" : ""}班別 ${assignedShift.name}，午休 ${settings.lunchStart} - ${settings.lunchEnd}、六日/休息日已扣除${skippedDays ? `，略過 ${skippedDays} 天休息日` : ""}）${unitWarning}`;
+  preview.textContent = `預計請假 ${hours} 小時（${fullDay ? "整天，" : ""}班別 ${assignedShift.name}，午休 ${settings.lunchStart} - ${settings.lunchEnd}${skippedDays ? `，略過 ${skippedDays} 天休息日` : ""}）${regionalDates.length ? `。已略過適用的颱風假 ${regionalDates.join("、")}` : ""}${unitWarning}`;
 }
 
 function calculateWorkingLeaveHours(start, end) {
@@ -353,6 +356,7 @@ function countSkippedRestDays(start, end) {
 }
 
 function isRestDay(date, dateKey = todayKey(date)) {
+  if (findTyphoonDay(dateKey, settings.typhoonDays, profile.workRegion)) return true;
   if (configuredMakeupWorkDates().has(dateKey)) return false;
   return isWeekend(date) || configuredHolidayDates().has(dateKey);
 }

@@ -26,16 +26,18 @@ import {
 import { callSecureFunction } from "./app.js";
 import { renderSecurityAdmin } from "./security-admin.js?v=20260724-5";
 import { correctionDisplayTime } from "./attendance-correction.js";
-import { findSpecialClosure } from "./work-schedule.js";
+import { findSpecialClosure, findTyphoonDay } from "./work-schedule.js";
 import { calculateDailyOvertimeHours } from "./overtime-hours.js";
 import { analyzeAttendanceSequence } from "./attendance-sequence.js";
 import { requestManualAttendanceCorrection, validManualAttendanceInput } from "./manual-attendance-dialog.js";
 import { createTaiwanHolidayImportDialog } from "./taiwan-holiday-import-dialog.js";
+import { createTyphoonLeaveRefundDialog } from "./typhoon-leave-refund-dialog.js";
+import { WORK_REGION_LABELS, normalizeWorkRegion, workRegionLabel } from "./work-regions.js";
 
 const mode = document.body.dataset.adminMode;
 const titleMap = {
   home: ["管理首頁", "管理員與主管審核工作台"],
-  employees: ["員工管理", "維護員工角色、部門與假別餘額"],
+  employees: ["員工管理", "維護員工角色、部門、地區與假別餘額"],
   attendance: ["出勤報表", "查詢每日工時與異常狀態"],
   leave: ["請假審核", "核准或駁回員工請假申請"],
   overtime: ["加班審核", "核准或駁回加班申請"],
@@ -288,11 +290,12 @@ async function renderHome() {
 
 async function setupAdminLateStatistics(userRows) {
   let visibleMonth = new Date(new Date().getFullYear(), new Date().getMonth(), 1);
-  const visibleUserIds = new Set(userRows.map((user) => user.id));
+  const visibleUsers = new Map(userRows.map((user) => [user.id, user]));
   let calendarData = { leaves: [], lateRecords: [], attendanceSettings: {} };
+  let workSettings;
 
   try {
-    calendarData = await callSecureFunction("getTeamCalendar");
+    [calendarData, workSettings] = await Promise.all([callSecureFunction("getTeamCalendar"), getWorkSettings()]);
   } catch (error) {
     console.error("遲到統計載入失敗", error);
     const message = escapeHtml(error?.message || "無法取得遲到統計，請稍後再試。");
@@ -302,10 +305,15 @@ async function setupAdminLateStatistics(userRows) {
   }
 
   const allLeaves = Array.isArray(calendarData?.leaves)
-    ? calendarData.leaves.filter((item) => visibleUserIds.has(item.userId))
+    ? calendarData.leaves.filter((item) => visibleUsers.has(item.userId))
     : [];
   const allLateRecords = Array.isArray(calendarData?.lateRecords)
-    ? calendarData.lateRecords.filter((item) => visibleUserIds.has(item.userId))
+    ? calendarData.lateRecords.filter((item) => {
+      const user = visibleUsers.get(item.userId);
+      if (!user) return false;
+      if (!normalizeWorkRegion(user.workRegion) && workSettings.typhoonDays?.some((day) => day.date === item.date)) return false;
+      return !findTyphoonDay(item.date, workSettings.typhoonDays, user.workRegion);
+    })
     : [];
   const settings = calendarData?.attendanceSettings || {
     lateGraceMinutes: 0,
@@ -516,6 +524,12 @@ async function renderEmployees() {
             <input class="form-control" id="createEmployeeDepartment" list="departmentOptions">
           </div>
           <div class="col-md-6">
+            <label class="form-label" for="createEmployeeWorkRegion">地區</label>
+            <select class="form-select" id="createEmployeeWorkRegion">
+              ${employeeRegionOptions()}
+            </select>
+          </div>
+          <div class="col-md-6">
             <label class="form-label" for="createEmployeeWorkMode">工作型態</label>
             <select class="form-select" id="createEmployeeWorkMode">
               <option value="office" selected>內勤（限公司打卡據點）</option>
@@ -553,6 +567,14 @@ async function renderEmployees() {
           </select>
         </div>
         <div>
+          <label class="form-label" for="employeeRegionFilter">地區</label>
+          <select class="form-select form-select-sm" id="employeeRegionFilter">
+            <option value="">全部地區</option>
+            ${Object.entries(WORK_REGION_LABELS).map(([region, label]) => `<option value="${region}">${label}</option>`).join("")}
+            <option value="unassigned">${workRegionLabel("")}</option>
+          </select>
+        </div>
+        <div>
           <label class="form-label" for="employeeRoleFilter">角色</label>
           <select class="form-select form-select-sm" id="employeeRoleFilter">
             <option value="">全部角色</option>
@@ -575,6 +597,7 @@ async function renderEmployees() {
     </div>`;
 
   bindCreateEmployeeForm();
+  const applyEmployeeFilters = bindEmployeeFilters(users.length);
 
   content.querySelectorAll("[data-save-user]").forEach((button) => {
     button.addEventListener("click", async () => {
@@ -593,12 +616,15 @@ async function renderEmployees() {
         }
         else payload[field] = input.value.trim();
       });
+      if (payload.workRegion === tr.dataset.workRegion) delete payload.workRegion;
       button.disabled = true;
       try {
         await callSecureFunction("updateEmployee", {
           userId: tr.dataset.id,
           ...payload
         });
+        tr.dataset.workRegion = normalizeWorkRegion(payload.workRegion ?? tr.dataset.workRegion);
+        applyEmployeeFilters();
         showToast("員工資料已更新", "success");
       } catch (error) {
         showToast(`更新失敗：${error.message}`, "danger");
@@ -607,15 +633,25 @@ async function renderEmployees() {
       }
     });
   });
-  bindEmployeeFilters(users.length);
   collapseEmployeeDetailsOnMobile();
+}
+
+function employeeRegionOptions(value = "") {
+  const current = normalizeWorkRegion(value);
+  return [
+    `<option value="">${workRegionLabel("")}</option>`,
+    ...Object.entries(WORK_REGION_LABELS).map(([region, label]) => (
+      `<option value="${region}" ${current === region ? "selected" : ""}>${label}</option>`
+    ))
+  ].join("");
 }
 
 function employeeEditorCard(row, users, shifts) {
   const role = roleLabels[row.role] || row.role || "未設定";
   const enabled = row.isActive !== false;
   const searchText = `${row.name || ""} ${row.email || ""}`.toLowerCase();
-  return `<section class="employee-editor-card" data-id="${row.id}" data-search="${escapeHtml(searchText)}" data-department="${escapeHtml(row.department || "")}" data-role="${row.role || ""}" data-active="${enabled ? "active" : "inactive"}">
+  const workRegion = normalizeWorkRegion(row.workRegion);
+  return `<section class="employee-editor-card" data-id="${row.id}" data-search="${escapeHtml(searchText)}" data-department="${escapeHtml(row.department || "")}" data-work-region="${workRegion}" data-role="${row.role || ""}" data-active="${enabled ? "active" : "inactive"}">
     <div class="employee-editor-head">
       <div>
         <div class="employee-editor-name">${escapeHtml(row.name || "未命名員工")}</div>
@@ -640,6 +676,12 @@ function employeeEditorCard(row, users, shifts) {
           <label class="form-label">部門</label>
           <input class="form-control form-control-sm" data-field="department" list="departmentOptions" value="${escapeHtml(row.department || "")}" placeholder="選擇或輸入部門">
         </div>
+        <label class="employee-field">
+          <span class="form-label d-block">地區</span>
+          <select class="form-select form-select-sm" data-field="workRegion">
+            ${employeeRegionOptions(workRegion)}
+          </select>
+        </label>
       </div>
       <details class="employee-editor-more" open>
         <summary>主管、代理人與假別</summary>
@@ -708,6 +750,7 @@ function collapseEmployeeDetailsOnMobile() {
 function bindEmployeeFilters(total) {
   const search = qs("#employeeSearch");
   const department = qs("#employeeDepartmentFilter");
+  const region = qs("#employeeRegionFilter");
   const role = qs("#employeeRoleFilter");
   const active = qs("#employeeActiveFilter");
   const count = qs("#employeeFilterCount");
@@ -715,12 +758,14 @@ function bindEmployeeFilters(total) {
   const applyFilters = () => {
     const keyword = search.value.trim().toLowerCase();
     const departmentValue = department.value;
+    const regionValue = region.value;
     const roleValue = role.value;
     const activeValue = active.value;
     let visible = 0;
     cards.forEach((card) => {
       const matched = (!keyword || card.dataset.search.includes(keyword))
         && (!departmentValue || card.dataset.department === departmentValue)
+        && (!regionValue || (card.dataset.workRegion || "unassigned") === regionValue)
         && (!roleValue || card.dataset.role === roleValue)
         && (!activeValue || card.dataset.active === activeValue);
       card.hidden = !matched;
@@ -728,8 +773,9 @@ function bindEmployeeFilters(total) {
     });
     count.textContent = `${visible} / ${total} 人`;
   };
-  [search, department, role, active].forEach((input) => input.addEventListener("input", applyFilters));
-  [department, role, active].forEach((input) => input.addEventListener("change", applyFilters));
+  search.addEventListener("input", applyFilters);
+  [department, region, role, active].forEach((input) => input.addEventListener("change", applyFilters));
+  return applyFilters;
 }
 
 function managerOptions(users, row) {
@@ -924,7 +970,7 @@ async function renderAttendanceReport() {
 }
 
 function buildTodayMissingClockInUsers(users, attendanceRows, settings, today) {
-  if (isCompanyRestDay(today, settings)) return [];
+  if (isCompanyRestDay(today, settings)) return { missingUsers: [], regionReviewUsers: [] };
   const checkedInUserIds = new Set(
     attendanceRows
       .filter((row) => (row.date || dateKeyFromTimestamp(row.timestamp)) === today && row.type === "checkIn")
@@ -932,19 +978,22 @@ function buildTodayMissingClockInUsers(users, attendanceRows, settings, today) {
       .filter(Boolean)
   );
   const shifts = normalizeWorkShifts(settings);
-  return users
-    .filter((user) => user.isActive !== false
-      && user.attendanceRequired !== false
-      && !checkedInUserIds.has(user.id))
+  const requiredUsers = users
+    .filter((user) => user.isActive !== false && user.attendanceRequired !== false)
     .map((user) => {
       const shift = shifts.find((item) => item.id === user.defaultShiftId) || shifts[0] || {};
-      return { ...user, shiftName: shift.name || "未設定班別", workStart: shift.workStart || "-" };
+      return { ...user, shiftName: shift.name || "未設定班別", workStart: shift.workStart || "-",
+        typhoonStatus: attendanceTyphoonStatus(today, user, settings) };
     })
     .sort((a, b) => String(a.department || "").localeCompare(String(b.department || ""), "zh-Hant")
       || String(a.name || a.email || "").localeCompare(String(b.name || b.email || ""), "zh-Hant"));
+  return {
+    missingUsers: requiredUsers.filter((user) => !user.typhoonStatus && !checkedInUserIds.has(user.id)),
+    regionReviewUsers: requiredUsers.filter((user) => user.typhoonStatus === "regionReview")
+  };
 }
 
-function todayMissingAttendanceHtml(users, today, settings) {
+function todayMissingAttendanceHtml({ missingUsers, regionReviewUsers }, today, settings) {
   if (isCompanyRestDay(today, settings)) {
     return `
       <div class="panel p-3 mb-3">
@@ -965,11 +1014,11 @@ function todayMissingAttendanceHtml(users, today, settings) {
             <h2 class="h5 mb-1">今日尚未打卡人員</h2>
             <div class="small muted">${today}，供人事主管關切未簽到原因</div>
           </div>
-          <span class="badge ${users.length ? "text-bg-warning" : "text-bg-success"}">${users.length ? `${users.length} 人 · 展開` : "全員已簽到 · 展開"}</span>
+          <span class="badge ${missingUsers.length || regionReviewUsers.length ? "text-bg-warning" : "text-bg-success"}">${missingUsers.length} 人未簽到${regionReviewUsers.length ? ` · ${regionReviewUsers.length} 人待確認地區` : ""} · 展開</span>
         </summary>
         <div class="table-responsive mt-3"><table class="table align-middle mb-0">
           <thead><tr><th>姓名</th><th>Email</th><th>部門</th><th>角色</th><th>班別</th><th>上班時間</th></tr></thead>
-          <tbody>${users.length ? users.map((user) => `<tr>
+          <tbody>${missingUsers.length ? missingUsers.map((user) => `<tr>
             <td>${user.name || "-"}</td>
             <td>${user.email || "-"}</td>
             <td>${user.department || "未分部門"}</td>
@@ -978,6 +1027,8 @@ function todayMissingAttendanceHtml(users, today, settings) {
             <td>${user.workStart}</td>
           </tr>`).join("") : `<tr><td colspan="6" class="muted">今天沒有尚未打卡人員</td></tr>`}</tbody>
         </table></div>
+        ${regionReviewUsers.length ? `<div class="mt-3"><h3 class="h6">地區未設定，需個別確認</h3>
+          <ul class="mb-0">${regionReviewUsers.map((user) => `<li>${escapeHtml(user.name || user.email || "未命名")} · ${escapeHtml(user.department || "未分部門")}</li>`).join("")}</ul></div>` : ""}
       </details>
     </div>`;
 }
@@ -1083,7 +1134,7 @@ function renderSelectedAttendance(userId, usersById, allAttendanceRows, allLeave
       <td>${row.workHours}</td>
       <td>${row.lateMinutes ? `${row.lateMinutes} 分` : "-"}</td>
       <td>${row.earlyLeaveMinutes ? `${row.earlyLeaveMinutes} 分` : "-"}</td>
-      <td>${summaryStatusBadge(row)}</td>
+      <td>${summaryStatusBadge(row)}${row.typhoonStatus && row.typhoonStatus !== row.status ? `<div class="small muted mt-1">${summaryStatusText(row.typhoonStatus)}</div>` : ""}</td>
       <td>${manualPunchActionHtml(row)}</td>
     </tr>`;
   }).join("") : `<tr><td colspan="11" class="muted">此員工尚無出勤資料</td></tr>`;
@@ -1202,11 +1253,11 @@ function buildMonthlyAttendanceStats(summaryRows) {
   const leaveHours = Number(summaryRows.reduce((sum, row) => sum + Number(row.creditedLeaveHours || 0), 0).toFixed(2));
   const expectedHours = Number(summaryRows.reduce((sum, row) => sum + Number(row.expectedHours || 0), 0).toFixed(2));
   const creditedHours = Number((workHours + leaveHours).toFixed(2));
-  const confirmedRows = summaryRows.filter((row) => !row.pendingCorrection);
+  const confirmedRows = summaryRows.filter((row) => !row.pendingCorrection && !row.typhoonStatus);
   const confirmedExpectedHours = confirmedRows.reduce((sum, row) => sum + Number(row.expectedHours || 0), 0);
   const confirmedCreditedHours = confirmedRows.reduce((sum, row) => sum + Number(row.workHours || 0) + Number(row.creditedLeaveHours || 0), 0);
   return {
-    days: summaryRows.length,
+    days: summaryRows.filter((row) => !row.typhoonStatus).length,
     expectedHours,
     workHours,
     leaveHours,
@@ -1217,7 +1268,7 @@ function buildMonthlyAttendanceStats(summaryRows) {
     lateMinutes: summaryRows.reduce((sum, row) => sum + Number(row.lateMinutes || 0), 0),
     earlyLeaveCount: summaryRows.filter((row) => row.earlyLeaveMinutes > 0).length,
     earlyLeaveMinutes: summaryRows.reduce((sum, row) => sum + Number(row.earlyLeaveMinutes || 0), 0),
-    abnormalCount: summaryRows.filter((row) => row.status !== "normal").length
+    abnormalCount: summaryRows.filter((row) => !["normal", "typhoon", "regionReview"].includes(row.status)).length
   };
 }
 
@@ -1250,10 +1301,11 @@ function bindCreateEmployeeForm() {
     const email = qs("#createEmployeeEmail").value.trim();
     const password = qs("#createEmployeePassword").value;
     const workMode = qs("#createEmployeeWorkMode").value;
+    const workRegion = qs("#createEmployeeWorkRegion").value;
     submitButton.disabled = true;
 
     try {
-      await createEmployeeAccount({ name, department, email, password, workMode });
+      await createEmployeeAccount({ name, department, email, password, workMode, workRegion });
       showToast(`已建立 ${name} 的員工帳號`, "success");
       form.reset();
       await renderEmployees();
@@ -1264,8 +1316,8 @@ function bindCreateEmployeeForm() {
   });
 }
 
-async function createEmployeeAccount({ name, department, email, password, workMode }) {
-  await callSecureFunction("createEmployeeAccount", { name, department, email, password, workMode });
+async function createEmployeeAccount({ name, department, email, password, workMode, workRegion }) {
+  await callSecureFunction("createEmployeeAccount", { name, department, email, password, workMode, workRegion });
 }
 
 function authErrorMessage(error) {
@@ -1525,13 +1577,14 @@ function buildAttendancePrintRows(user, summaryRows, attendanceRows, approvedLea
     }
     const date = `${period.year}-${String(period.month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
     const summary = summaryByDate.get(date);
-    const canCorrectDailyHours = correctDailyHours && !summary?.pendingCorrection;
-    const dayLeaves = approvedLeaves.filter((item) => isLeaveOnDate(item, date));
+    const typhoonStatus = summary?.typhoonStatus || attendanceTyphoonStatus(date, user, settings);
+    const canCorrectDailyHours = correctDailyHours && !summary?.pendingCorrection && !typhoonStatus;
+    const dayLeaves = typhoonStatus ? [] : approvedLeaves.filter((item) => isLeaveOnDate(item, date));
     const leaveRanges = formatPrintLeaveRanges(dayLeaves, date);
     const isWorkTimeNotEnough = summary?.status === "workTimeNotEnough";
-    const statusNote = summary && summary.status !== "normal" && !(canCorrectDailyHours && isWorkTimeNotEnough)
-      ? summaryStatusText(summary.status, summary.missingType)
-      : "";
+    const statusNote = !(canCorrectDailyHours && isWorkTimeNotEnough)
+      ? attendanceReportStatusText(summary?.status || "normal", summary?.missingType, typhoonStatus)
+      : "正常";
     const leaveHours = Number(summary?.creditedLeaveHours || 0);
     const originalWorkHours = Number(summary?.workHours || 0);
     const availableWorkHours = Math.max(0, Number(settings.standardHours || 8) - leaveHours);
@@ -1544,7 +1597,7 @@ function buildAttendancePrintRows(user, summaryRows, attendanceRows, approvedLea
     rows.push({
       day,
       weekday: weekdayShort(new Date(`${date}T00:00:00`)),
-      isRestDay: isCompanyRestDay(date, settings),
+      isRestDay: typhoonStatus === "typhoon" || isCompanyRestDay(date, settings),
       ...attendancePrintPunches(date, rowsByDate.get(date) || [], settings, {
         enabled: canCorrectDailyHours && user.workMode === "field",
         employeeId: user.id,
@@ -1554,7 +1607,7 @@ function buildAttendancePrintRows(user, summaryRows, attendanceRows, approvedLea
       workHours: workHours ? workHours.toFixed(2).replace(/\.00$/, "") : "",
       leaveHours: leaveHours ? leaveHours.toFixed(2).replace(/\.00$/, "") : "",
       leaveTypes: Array.from(new Set(dayLeaves.map((item) => leaveTypeLabel(item.leaveType)))).join("、"),
-      note: [leaveRanges, statusNote].filter(Boolean).join(" / ")
+      note: [leaveRanges, statusNote === "正常" ? "" : statusNote].filter(Boolean).join(" / ")
     });
   }
   return [...rows.slice(0, 16), ...rows.slice(16, 32)];
@@ -1670,7 +1723,7 @@ function downloadAttendanceCsv(summaryRows, user, period) {
     row.workHours,
     row.lateMinutes || 0,
     row.earlyLeaveMinutes || 0,
-    summaryStatusText(row.status, row.missingType)
+    attendanceReportStatusText(row.status, row.missingType, row.typhoonStatus)
   ]);
   const csv = [headers, ...rows].map((row) => row.map(csvCell).join(",")).join("\r\n");
   const blob = new Blob([`\uFEFF${csv}`], { type: "text/csv;charset=utf-8" });
@@ -1876,9 +1929,27 @@ function summaryStatusText(status, missingType = "") {
     earlyLeave: "早退",
     workTimeNotEnough: "工時不足",
     missing: "未打卡",
-    incomplete: "資料不完整"
+    incomplete: "資料不完整",
+    typhoon: "分區颱風假",
+    regionReview: "地區未設定，需個別確認"
   };
   return labels[status] || status || "-";
+}
+
+function attendanceReportStatusText(status, missingType, typhoonStatus) {
+  if (!typhoonStatus) return summaryStatusText(status, missingType);
+  const label = summaryStatusText(typhoonStatus);
+  return status === "incomplete" ? `${label} / ${summaryStatusText(status, missingType)}` : label;
+}
+
+function attendanceTyphoonStatus(date, user, settings) {
+  const rows = settings.typhoonDays;
+  if (!Array.isArray(rows) || !rows.length) return "";
+  if (findTyphoonDay(date, rows, user.workRegion)) return "typhoon";
+  if (!normalizeWorkRegion(user.workRegion) && !isCompanyRestDay(date, settings) && rows.some((item) => item?.date === date)) {
+    return "regionReview";
+  }
+  return "";
 }
 
 function buildAttendanceSummaryRows(attendanceRows, user, settings, approvedLeaves = [], period = null) {
@@ -1891,7 +1962,7 @@ function buildAttendanceSummaryRows(attendanceRows, user, settings, approvedLeav
   });
 
   if (period && user.attendanceRequired !== false) {
-    expectedWorkDates(period, settings).forEach((date) => {
+    attendanceSummaryDates(period, user, settings).forEach((date) => {
       if (!groups.has(date)) groups.set(date, []);
     });
   }
@@ -1907,13 +1978,16 @@ function buildAttendanceSummaryRows(attendanceRows, user, settings, approvedLeav
       const shift = resolveReportShift(source, user, settings);
       const checkInDate = firstIn ? timestampToDate(firstIn.timestamp) : null;
       const checkOutDate = lastOut ? timestampToDate(lastOut.timestamp) : null;
-      const dayLeaves = approvedLeaves.filter((item) => isLeaveOnDate(item, date));
-      const expectedHours = scheduledWorkHours(date, shift, settings);
-      const creditedLeaveHours = calculateReportApprovedLeaveWorkHours(date, dayLeaves, shift, settings);
+      const typhoonStatus = attendanceTyphoonStatus(date, user, settings);
+      const dayLeaves = typhoonStatus ? [] : approvedLeaves.filter((item) => isLeaveOnDate(item, date));
+      const expectedHours = typhoonStatus ? 0 : scheduledWorkHours(date, shift, settings);
+      const creditedLeaveHours = typhoonStatus ? 0 : calculateReportApprovedLeaveWorkHours(date, dayLeaves, shift, settings);
       const workHours = calculateReportWorkHours(date, ordered, settings, dayLeaves);
-      const lateMinutes = checkInDate ? calculateAdjustedLateMinutes(date, checkInDate, shift, settings, dayLeaves) : 0;
-      const earlyLeaveMinutes = checkOutDate ? calculateAdjustedEarlyLeaveMinutes(date, checkOutDate, shift, settings, dayLeaves) : 0;
-      const status = resolveReportStatus(firstIn, lastOut, workHours + creditedLeaveHours, lateMinutes, earlyLeaveMinutes, expectedHours);
+      const lateMinutes = !typhoonStatus && checkInDate ? calculateAdjustedLateMinutes(date, checkInDate, shift, settings, dayLeaves) : 0;
+      const earlyLeaveMinutes = !typhoonStatus && checkOutDate ? calculateAdjustedEarlyLeaveMinutes(date, checkOutDate, shift, settings, dayLeaves) : 0;
+      const punchStatus = resolveReportStatus(firstIn, lastOut, workHours + creditedLeaveHours, lateMinutes, earlyLeaveMinutes, expectedHours);
+      const status = typhoonStatus && punchStatus !== "incomplete" ? typhoonStatus : punchStatus;
+      const missingType = !firstIn && (!typhoonStatus || lastOut) ? "checkIn" : (sequence.hasOpenCheckIn ? "checkOut" : "");
 
       return {
         date,
@@ -1929,26 +2003,26 @@ function buildAttendanceSummaryRows(attendanceRows, user, settings, approvedLeav
         expectedHours,
         checkInText: checkInDate ? fmtTime(checkInDate) : "-",
         checkOutText: checkOutDate ? fmtTime(checkOutDate) : "-",
-        missingType: !firstIn ? "checkIn" : (sequence.hasOpenCheckIn ? "checkOut" : ""),
+        missingType,
         pendingCorrection: sequence.hasOpenCheckIn,
         workHours,
         creditedLeaveHours,
         lateMinutes,
         earlyLeaveMinutes,
+        typhoonStatus,
         status
       };
     });
 }
 
-function expectedWorkDates(period, settings) {
+function attendanceSummaryDates(period, user, settings) {
   const today = todayKey();
   const dates = [];
   const daysInMonth = new Date(period.year, period.month, 0).getDate();
   for (let day = 1; day <= daysInMonth; day += 1) {
     const date = new Date(period.year, period.month - 1, day);
     const dateKey = localDateKey(date);
-    if (dateKey > today) continue;
-    if (!isCompanyRestDay(dateKey, settings)) dates.push(dateKey);
+    if (attendanceTyphoonStatus(dateKey, user, settings) || (dateKey <= today && !isCompanyRestDay(dateKey, settings))) dates.push(dateKey);
   }
   return dates;
 }
@@ -1993,6 +2067,7 @@ function attendanceRecordStatusForReport(row, user, settings, approvedLeaves, se
   const at = timestampToDate(row.timestamp);
   const date = row.date || dateKeyFromTimestamp(row.timestamp);
   if (!date || Number.isNaN(at.getTime())) return row.status || "normal";
+  if (attendanceTyphoonStatus(date, user, settings)) return "normal";
   if (sequence && row.type === "checkIn" && row !== sequence.firstCheckIn) return "normal";
   if (sequence && row.type === "checkOut" && row !== sequence.finalCheckOut) return "normal";
   const shift = resolveReportShift(row, user, settings);
@@ -2109,6 +2184,8 @@ function resolveReportStatus(firstIn, lastOut, creditedHours, lateMinutes, early
 
 function summaryStatusBadge(row) {
   if (row.status === "missing") return `<span class="badge text-bg-danger">未打卡</span>`;
+  if (row.status === "typhoon") return `<span class="badge text-bg-info">分區颱風假</span>`;
+  if (row.status === "regionReview") return `<span class="badge text-bg-warning">地區未設定，需個別確認</span>`;
   if (row.status === "incomplete" && row.missingType === "checkOut") return `<span class="badge text-bg-warning">${summaryStatusText(row.status, row.missingType)}</span>`;
   if (row.status === "incomplete") return `<span class="badge text-bg-secondary">資料不完整</span>`;
   return badge(row.status);
@@ -2178,7 +2255,7 @@ async function renderRequests(collectionName) {
   const [snap, usersSnap, workSettings] = await Promise.all([
     getReviewerDocs(collectionName),
     getReviewerDocs("users"),
-    isLeave ? Promise.resolve(null) : getWorkSettings()
+    getWorkSettings()
   ]);
   const users = usersSnap.docs.map((item) => ({ id: item.id, ...item.data() }));
   const usersById = Object.fromEntries(users.map((user) => [user.id, user]));
@@ -2252,6 +2329,16 @@ async function renderRequests(collectionName) {
         <thead><tr><th>申請人</th><th>類型</th><th>時間</th><th>時數</th>${isLeave ? "<th>職務代理人</th>" : "<th>地點</th>"}<th>原因</th><th>狀態</th><th></th></tr></thead>
         <tbody>${requests.length ? requests.map((row) => {
           const type = isLeave ? leaveTypeLabel(row.leaveType) : (row.convertToCompTime ? "加班轉補休" : "加班費");
+          const workRegion = normalizeWorkRegion(usersById[row.userId]?.workRegion);
+          const firstDay = dateKeyFromTimestamp(row.startTime);
+          const lastDay = dateKeyFromTimestamp(row.endTime);
+          const typhoonDays = isLeave && Array.isArray(workSettings.typhoonDays)
+            ? workSettings.typhoonDays.filter((day) => day?.date >= firstDay && day.date <= lastDay)
+            : [];
+          const affectedDays = typhoonDays.filter((day) => Array.isArray(day.regions) && day.regions.includes(workRegion));
+          const refundedHours = (Array.isArray(row.typhoonRefunds) ? row.typhoonRefunds : [])
+            .reduce((total, refund) => total + (Number(refund.hours) || 0), 0);
+          const needsRegion = !workRegion && typhoonDays.length > 0 && ["approved", "pending"].includes(row.status);
           const calculatedHours = isLeave ? Number(row.hours) : calculateDailyOvertimeHours(
             timestampToDate(row.startTime),
             timestampToDate(row.endTime),
@@ -2267,6 +2354,9 @@ async function renderRequests(collectionName) {
               primaryActions.push(`<button class="btn btn-sm btn-outline-primary" data-recalculate-overtime="${escapeHtml(row.id)}">修正為 ${calculatedHours} 小時</button>`);
             }
             if (adminProfile.role === "admin") {
+              if (isLeave && ["annual", "compensatory"].includes(row.leaveType) && (affectedDays.length || refundedHours)) {
+                primaryActions.push(`<button class="btn btn-sm btn-outline-primary" type="button" data-typhoon-leave-refund="${escapeHtml(row.id)}">颱風假退回</button>`);
+              }
               primaryActions.push(`<button class="btn btn-sm btn-outline-danger" data-void-${isLeave ? "leave" : "overtime"}="${escapeHtml(row.id)}">無效</button>`);
             }
           }
@@ -2280,10 +2370,10 @@ async function renderRequests(collectionName) {
             <td data-label="申請人"><strong>${escapeHtml(row.userName || "-")}</strong><br><span class="muted small">${escapeHtml(row.department || "未設定部門")}</span></td>
             <td data-label="類型"><span class="request-type">${escapeHtml(type)}</span></td>
             <td data-label="時間" class="request-time"><time>${fmtDateTime(row.startTime)}</time><span class="request-time-arrow">至</span><time>${fmtDateTime(row.endTime)}</time></td>
-            <td data-label="時數"><strong>${calculatedHours}</strong><span class="small muted"> 小時</span>${hoursMismatch ? `<div class="small text-warning">原記錄 ${row.hours}</div>` : ""}</td>
+            <td data-label="時數"><strong>${calculatedHours}</strong><span class="small muted"> 小時</span>${hoursMismatch ? `<div class="small text-warning">原記錄 ${row.hours}</div>` : ""}${refundedHours ? `<div class="small text-success">颱風假已退回 ${Number(refundedHours.toFixed(2))} 小時</div>` : ""}</td>
             ${isLeave ? `<td data-label="職務代理人">${escapeHtml(row.proxyUserName || "-")}</td>` : `<td data-label="地點">${escapeHtml(row.location || "-")}</td>`}
             <td data-label="原因" class="request-reason">${escapeHtml(row.reason || "-")}</td>
-            <td data-label="狀態">${badge(row.status)}${row.status === "voided" && row.voidReason ? `<div class="small text-danger mt-1">${escapeHtml(row.voidReason)}</div>` : ""}</td>
+            <td data-label="狀態">${badge(row.status)}${needsRegion ? `<div class="small text-warning-emphasis mt-1">颱風假地區待確認</div>` : ""}${row.status === "voided" && row.voidReason ? `<div class="small text-danger mt-1">${escapeHtml(row.voidReason)}</div>` : ""}</td>
             <td data-label="操作" class="request-actions"><div class="request-action-group">${primaryAction}${printAction || (!primaryAction ? "-" : "")}</div></td>
           </tr>`;
         }).join("") : `<tr><td colspan="8" class="muted">尚無資料</td></tr>`}</tbody>
@@ -2291,6 +2381,7 @@ async function renderRequests(collectionName) {
       <div class="request-empty-state border rounded p-4 text-center muted" id="requestFilteredEmpty" hidden>沒有符合篩選條件的申請。</div>
     </div>
     ${isLeave && adminProfile.role === "admin" ? `
+      <dialog class="border-0 p-0 rounded-3 shadow" id="typhoonLeaveRefundDialog" style="width:min(36rem,calc(100% - 2rem))"></dialog>
       <div class="modal fade" id="voidLeaveModal" tabindex="-1" aria-labelledby="voidLeaveModalLabel" aria-hidden="true">
         <div class="modal-dialog modal-dialog-centered">
           <form class="modal-content" id="voidLeaveForm">
@@ -2303,7 +2394,7 @@ async function renderRequests(collectionName) {
               <div class="alert alert-warning py-2" id="voidLeaveSummary"></div>
               <label class="form-label" for="voidLeaveReason">無效原因</label>
               <textarea class="form-control" id="voidLeaveReason" rows="3" maxlength="300" required placeholder="例如：員工取消原定請假"></textarea>
-              <div class="form-text">若為特休或補休，確認後會立即歸還本張假單扣除的時數。</div>
+              <div class="form-text">若為特休或補休，會歸還本張假單尚未退回的時數。</div>
             </div>
             <div class="modal-footer">
               <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">取消</button>
@@ -2361,7 +2452,24 @@ async function renderRequests(collectionName) {
       }
     });
   });
-  if (isLeave && adminProfile.role === "admin") bindVoidLeaveActions(requests);
+  if (isLeave && adminProfile.role === "admin") {
+    bindVoidLeaveActions(requests);
+    const openRefund = createTyphoonLeaveRefundDialog({
+      dialog: qs("#typhoonLeaveRefundDialog"),
+      loadPreview: (requestId) => callSecureFunction("previewTyphoonLeaveRefund", { requestId }),
+      saveRefund: (data) => callSecureFunction("refundTyphoonLeave", data),
+      onSaved: async (result) => {
+        showToast(`已退回 ${result.hours} 小時${leaveTypeLabel(result.leaveType)}`, "success");
+        await renderRequests("leaveRequests");
+      }
+    });
+    content.querySelectorAll("[data-typhoon-leave-refund]").forEach((button) => {
+      button.addEventListener("click", () => {
+        const request = requests.find((item) => item.id === button.dataset.typhoonLeaveRefund);
+        if (request) void openRefund(request);
+      });
+    });
+  }
   if (!isLeave && adminProfile.role === "admin") bindVoidOvertimeActions(requests);
 }
 
@@ -2641,7 +2749,7 @@ async function renderSettings() {
       <div class="d-flex justify-content-between align-items-start gap-3 flex-wrap mb-3">
         <div>
           <h2 class="h5 mb-1" id="annualCalendarTitle">年度行事曆設定</h2>
-          <p class="muted mb-0">每年分開保存休假日、公司休息日、補班日與特殊提早下班日，不必維護一個無限增長的文字框。</p>
+          <p class="muted mb-0">依年度管理休假日、補班日、分區颱風假與特殊提早下班日。</p>
         </div>
         <div class="d-flex align-items-center gap-2">
           <button class="btn btn-outline-secondary btn-sm" id="annualCalendarPrevYear" type="button" aria-label="上一年度">‹</button>
@@ -2654,8 +2762,12 @@ async function renderSettings() {
         <div class="row g-2 align-items-end">
           <div class="col-md-3"><label class="form-label" for="annualDayDate">日期</label><input class="form-control" id="annualDayDate" type="date"></div>
           <div class="col-md-4"><label class="form-label" for="annualDayName">名稱／不用上班原因</label><input class="form-control" id="annualDayName" maxlength="120" placeholder="例如：國慶日補假（因 10/10 國定假日）"></div>
-          <div class="col-md-3"><label class="form-label" for="annualDayType">類型</label><select class="form-select" id="annualDayType"><option value="holiday">國定／補假</option><option value="company_rest">公司休息日</option><option value="makeup_workday">補班日</option></select></div>
+          <div class="col-md-3"><label class="form-label" for="annualDayType">類型</label><select class="form-select" id="annualDayType"><option value="holiday">國定／補假</option><option value="company_rest">公司休息日</option><option value="makeup_workday">補班日</option><option value="typhoon">颱風假</option></select></div>
           <div class="col-md-2"><button class="btn btn-outline-primary w-100" id="annualDayAdd" type="button">加入／更新</button></div>
+          <fieldset class="col-12 mt-3" id="annualTyphoonRegions" hidden>
+            <legend class="h6 mb-2">適用地區</legend>
+            ${Object.entries(WORK_REGION_LABELS).map(([value, label]) => `<label class="form-check form-check-inline mb-0"><input class="form-check-input" type="checkbox" name="annualTyphoonRegion" value="${value}"><span class="form-check-label">${label}</span></label>`).join("")}
+          </fieldset>
         </div>
       </div>
       <div class="border rounded p-3 mb-3">
@@ -2818,12 +2930,29 @@ async function renderSettings() {
 function setupAnnualCalendarAdmin(initialCalendar, initialYear) {
   let year = initialYear;
   let days = Array.isArray(initialCalendar?.days) ? [...initialCalendar.days] : [];
+  let typhoonDays = Array.isArray(initialCalendar?.typhoonDays) ? [...initialCalendar.typhoonDays] : [];
   let closures = Array.isArray(initialCalendar?.specialClosures) ? [...initialCalendar.specialClosures] : [];
   let calendarRevision = initialCalendar?.revision;
   let savingCalendar = false;
   let pendingYearLoad = null;
   const yearInput = qs("#annualCalendarYear");
   const importButton = qs("#annualHolidayImport");
+  const dayType = qs("#annualDayType");
+  const typhoonRegions = qs("#annualTyphoonRegions");
+  const regionInputs = [...typhoonRegions.querySelectorAll('input[name="annualTyphoonRegion"]')];
+  const dayLabels = {
+    holiday: ["國定／補假", "text-bg-danger"],
+    company_rest: ["公司休息日", "text-bg-secondary"],
+    makeup_workday: ["補班日", "text-bg-success"],
+    typhoon: ["颱風假", "text-bg-warning"]
+  };
+
+  function setTyphoonRegions(regions = []) {
+    typhoonRegions.hidden = dayType.value !== "typhoon";
+    regionInputs.forEach((input) => { input.checked = regions.includes(input.value); });
+  }
+
+  dayType.addEventListener("change", () => setTyphoonRegions());
 
   function updateImportButton() {
     importButton.disabled = savingCalendar || pendingYearLoad !== null;
@@ -2831,6 +2960,7 @@ function setupAnnualCalendarAdmin(initialCalendar, initialYear) {
 
   function showCalendar(result) {
     days = Array.isArray(result?.days) ? [...result.days] : [];
+    typhoonDays = Array.isArray(result?.typhoonDays) ? [...result.typhoonDays] : [];
     closures = Array.isArray(result?.specialClosures) ? [...result.specialClosures] : [];
     calendarRevision = result?.revision;
     qs("#annualCalendarMigrationNotice").hidden = result?.migrated !== true;
@@ -2873,15 +3003,27 @@ function setupAnnualCalendarAdmin(initialCalendar, initialYear) {
   }
 
   function render() {
-    days.sort((a, b) => a.date.localeCompare(b.date));
+    const datedItems = [...days, ...typhoonDays.map((item) => ({ ...item, type: "typhoon" }))]
+      .sort((a, b) => a.date.localeCompare(b.date));
     closures.sort((a, b) => a.date.localeCompare(b.date));
-    qs("#annualDayList").innerHTML = days.length
-      ? `<div class="list-group">${days.map((item) => `<div class="list-group-item d-flex justify-content-between align-items-center gap-2"><div><strong>${escapeHtml(item.date)}</strong><span class="badge ms-2 ${item.type === "makeup_workday" ? "text-bg-success" : item.type === "company_rest" ? "text-bg-secondary" : "text-bg-danger"}">${item.type === "makeup_workday" ? "補班日" : item.type === "company_rest" ? "公司休息日" : "國定／補假"}</span><div class="small muted mt-1">${escapeHtml(item.name || "未命名")}</div></div><div class="d-flex gap-2"><button class="btn btn-outline-primary btn-sm" type="button" data-annual-day-edit="${escapeHtml(item.date)}">編輯</button><button class="btn btn-outline-danger btn-sm" type="button" data-annual-day-remove="${escapeHtml(item.date)}">移除</button></div></div>`).join("")}</div>`
+    qs("#annualDayList").innerHTML = datedItems.length
+      ? `<div class="list-group">${datedItems.map((item) => {
+        const [label, color] = dayLabels[item.type] || dayLabels.holiday;
+        const typhoon = item.type === "typhoon" ? " data-annual-typhoon" : "";
+        const regions = Array.isArray(item.regions) ? item.regions.map(workRegionLabel).join("、") : "";
+        return `<div class="list-group-item d-flex justify-content-between align-items-center gap-2">
+          <div><strong>${escapeHtml(item.date)}</strong><span class="badge ms-2 ${color}">${label}</span>
+            <div class="small muted mt-1">${escapeHtml(item.name || "未命名")}</div>
+            ${regions ? `<div class="small mt-1">適用 ${escapeHtml(regions)}</div>` : ""}
+          </div>
+          <div class="d-flex gap-2 flex-shrink-0"><button class="btn btn-outline-primary btn-sm" type="button" data-annual-day-edit="${escapeHtml(item.date)}"${typhoon}>編輯</button><button class="btn btn-outline-danger btn-sm" type="button" data-annual-day-remove="${escapeHtml(item.date)}"${typhoon}>移除</button></div>
+        </div>`;
+      }).join("")}</div>`
       : '<div class="muted border rounded p-3">這個年度尚未設定休假日或補班日。</div>';
     qs("#annualClosureList").innerHTML = closures.length
       ? `<div class="list-group">${closures.map((item) => `<div class="list-group-item d-flex justify-content-between align-items-center gap-2"><div><strong>${escapeHtml(item.date)} · ${escapeHtml(item.time)}</strong><div class="small muted mt-1">${escapeHtml(item.reason || "未填原因")}</div></div><button class="btn btn-outline-danger btn-sm" type="button" data-annual-closure-remove="${escapeHtml(item.date)}">移除</button></div>`).join("")}</div>`
       : '<div class="muted border rounded p-3">這個年度沒有特殊提早下班日。</div>';
-    qs("#annualCalendarCount").textContent = `${days.length} 個日期、${closures.length} 個提早下班日`;
+    qs("#annualCalendarCount").textContent = `${days.length} 個休假或補班日、${typhoonDays.length} 個颱風假、${closures.length} 個提早下班日`;
     qs("[data-annual-calendar-save-year]").textContent = year;
   }
 
@@ -2906,6 +3048,7 @@ function setupAnnualCalendarAdmin(initialCalendar, initialYear) {
       yearInput.value = year;
       qs("#annualDayDate").value = `${year}-01-01`;
       qs("#annualClosureDate").value = `${year}-01-01`;
+      setTyphoonRegions();
       showCalendar(result);
     } catch (error) {
       if (pendingYearLoad !== request) return;
@@ -2927,7 +3070,7 @@ function setupAnnualCalendarAdmin(initialCalendar, initialYear) {
     controls.forEach((control) => { control.disabled = true; });
     try {
       const result = await callSecureFunction("saveAnnualCalendar", {
-        year, days, specialClosures: closures,
+        year, days, specialClosures: closures, typhoonDays,
         ...(calendarRevision ? { revision: calendarRevision } : {})
       });
       showCalendar(result);
@@ -2941,25 +3084,32 @@ function setupAnnualCalendarAdmin(initialCalendar, initialYear) {
 
   qs("#annualDayAdd").addEventListener("click", async () => {
     if (savingCalendar || pendingYearLoad) return;
+    const isTyphoon = dayType.value === "typhoon";
     const item = {
       date: qs("#annualDayDate").value,
-      name: qs("#annualDayName").value.trim(),
-      type: qs("#annualDayType").value
+      name: qs("#annualDayName").value.trim() || (isTyphoon ? "颱風假" : "")
     };
     if (!belongsToSelectedYear(item.date) || !item.name) {
       showToast("請填寫所選年度內的日期與名稱", "warning");
       return;
     }
-    const previousDays = days;
-    days = days.filter((existing) => existing.date !== item.date);
-    days.push(item);
-    render();
+    if (isTyphoon) {
+      item.regions = regionInputs.filter((input) => input.checked).map((input) => input.value);
+      if (!item.regions.length) {
+        showToast("請至少選擇一個颱風假適用地區", "warning");
+        return;
+      }
+    } else {
+      item.type = dayType.value;
+    }
+    const previousDays = isTyphoon ? typhoonDays : days;
+    updateDayList(isTyphoon, [...previousDays.filter((existing) => existing.date !== item.date), item]);
     try {
       await persistCalendar(`${item.date} 已更新並儲存`);
       qs("#annualDayName").value = "";
+      setTyphoonRegions();
     } catch (error) {
-      days = previousDays;
-      render();
+      updateDayList(isTyphoon, previousDays);
       showToast(`日期儲存失敗：${error.message}`, "danger");
     }
   });
@@ -2987,28 +3137,35 @@ function setupAnnualCalendarAdmin(initialCalendar, initialYear) {
       showToast(`提早下班設定儲存失敗：${error.message}`, "danger");
     }
   });
+  function updateDayList(isTyphoon, entries) {
+    if (isTyphoon) typhoonDays = entries;
+    else days = entries;
+    render();
+  }
+
   qs("#annualDayList").addEventListener("click", async (event) => {
     if (savingCalendar || pendingYearLoad) return;
     const editButton = event.target.closest("[data-annual-day-edit]");
     if (editButton) {
-      const item = days.find((day) => day.date === editButton.dataset.annualDayEdit);
+      const isTyphoon = editButton.hasAttribute("data-annual-typhoon");
+      const item = (isTyphoon ? typhoonDays : days).find((day) => day.date === editButton.dataset.annualDayEdit);
       if (!item) return;
       qs("#annualDayDate").value = item.date;
       qs("#annualDayName").value = item.name || "";
-      qs("#annualDayType").value = item.type;
+      dayType.value = isTyphoon ? "typhoon" : item.type;
+      setTyphoonRegions(item.regions);
       qs("#annualDayName").focus();
       return;
     }
     const button = event.target.closest("[data-annual-day-remove]");
     if (!button) return;
-    const previousDays = days;
-    days = days.filter((item) => item.date !== button.dataset.annualDayRemove);
-    render();
+    const isTyphoon = button.hasAttribute("data-annual-typhoon");
+    const previousDays = isTyphoon ? typhoonDays : days;
+    updateDayList(isTyphoon, previousDays.filter((item) => item.date !== button.dataset.annualDayRemove));
     try {
       await persistCalendar(`${button.dataset.annualDayRemove} 已移除並儲存`);
     } catch (error) {
-      days = previousDays;
-      render();
+      updateDayList(isTyphoon, previousDays);
       showToast(`日期移除失敗：${error.message}`, "danger");
     }
   });

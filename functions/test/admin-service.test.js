@@ -49,7 +49,7 @@ function fakeFirestore(initial) {
   };
 }
 
-function handlersFor(db, calls, role = "admin") {
+function handlersFor(db, calls, role = "admin", overrides = {}) {
   return createAdminHandlers({
     db,
     audit: async () => {},
@@ -62,9 +62,203 @@ function handlersFor(db, calls, role = "admin") {
     },
     requireReviewer: () => {},
     rebuildAttendanceDaily: async (...args) => calls.daily.push(args),
-    rebuildPunchGuard: async (...args) => calls.guard.push(args)
+    rebuildPunchGuard: async (...args) => calls.guard.push(args),
+    ...overrides
   });
 }
+
+test("審核跨颱風假的假單時核對適用地區與時數，保留已免扣的日期", async () => {
+  const makeDb = (workRegion, hours) => fakeFirestore({
+    "users/u1": { workRegion, annualLeaveHours: 24 },
+    "workSettings/default": { typhoonDays: [{ date: "2026-12-14", name: "颱風假", regions: ["north"] }] },
+    "leaveRequests/typhoon-review": { userId: "u1", leaveType: "annual", status: "pending", hours,
+      startTime: "2026-12-14T09:00:00+08:00", endTime: "2026-12-15T18:00:00+08:00",
+      workStart: "09:00", workEnd: "18:00" }
+  });
+  const request = { auth: { uid: "actor" }, data: { collectionName: "leaveRequests", requestId: "typhoon-review", status: "approved" } };
+  const approve = (db) => handlersFor(db, { daily: [], guard: [] }).reviewHrRequest(request);
+
+  const stale = makeDb("north", 16);
+  await assert.rejects(approve(stale), { code: "failed-precondition" });
+  assert.equal(stale.documents.get("users/u1").annualLeaveHours, 24);
+  assert.equal(stale.documents.get("leaveRequests/typhoon-review").status, "pending");
+
+  const unknown = makeDb("", 16);
+  await assert.rejects(approve(unknown), { code: "failed-precondition" });
+
+  const affected = makeDb("north", 8);
+  await approve(affected);
+  assert.deepEqual(affected.documents.get("leaveRequests/typhoon-review").typhoonExcludedDates, ["2026-12-14"]);
+  assert.equal(affected.documents.get("leaveRequests/typhoon-review").hours, 8);
+
+  const unaffected = makeDb("south", 16);
+  await approve(unaffected);
+  assert.equal(unaffected.documents.get("leaveRequests/typhoon-review").typhoonExcludedDates, undefined);
+});
+
+test("員工新增與編輯可設定地區，舊版呼叫省略欄位時保留原設定", async () => {
+  const db = fakeFirestore({});
+  const auditRows = [];
+  const auth = {
+    createUser: async () => ({ uid: "u1" }),
+    getUser: async () => ({ displayName: "測試員工", disabled: false, customClaims: {} }),
+    updateUser: async () => {},
+    setCustomUserClaims: async () => {}
+  };
+  const handlers = handlersFor(db, { daily: [], guard: [] }, "admin", {
+    audit: async (action, actor, details) => auditRows.push({ action, details }),
+    getAuthClient: () => auth
+  });
+  const authContext = { uid: "actor" };
+  const employee = { name: "測試員工", department: "測試部門", workMode: "office" };
+  const newEmployee = { ...employee, email: "employee@example.test", password: "測試員工密碼12345678" };
+  const editEmployee = {
+    ...employee,
+    userId: "u1",
+    role: "employee",
+    annualLeaveHours: 56,
+    compensatoryLeaveHours: 0
+  };
+
+  await assert.rejects(
+    () => handlers.createEmployeeAccount({ auth: authContext, data: { ...newEmployee, workRegion: "east" } }),
+    { code: "invalid-argument" }
+  );
+  assert.equal(db.documents.has("users/u1"), false);
+
+  await handlers.createEmployeeAccount({ auth: authContext, data: { ...newEmployee, workRegion: "north" } });
+  assert.equal(db.documents.get("users/u1").workRegion, "north");
+
+  await handlers.updateEmployee({ auth: authContext, data: editEmployee });
+  assert.equal(db.documents.get("users/u1").workRegion, "north");
+
+  await assert.rejects(
+    () => handlers.updateEmployee({ auth: authContext, data: { ...editEmployee, workRegion: ["north"] } }),
+    { code: "invalid-argument" }
+  );
+  assert.equal(db.documents.get("users/u1").workRegion, "north");
+
+  await handlers.updateEmployee({ auth: authContext, data: { ...editEmployee, workRegion: "central" } });
+  assert.equal(db.documents.get("users/u1").workRegion, "central");
+  assert.equal(auditRows.at(-1).details.before.workRegion, "north");
+  assert.equal(auditRows.at(-1).details.after.workRegion, "central");
+
+  await handlers.updateEmployee({ auth: authContext, data: { ...editEmployee, workRegion: "" } });
+  assert.equal(db.documents.get("users/u1").workRegion, "");
+});
+
+function typhoonRefundFixture(overrides = {}) {
+  return fakeFirestore({
+    "users/u1": { department: "測試部門", workRegion: "north", annualLeaveHours: 44, compensatoryLeaveHours: 20 },
+    "leaveRequests/l1": {
+      userId: "u1",
+      leaveType: "annual",
+      status: "approved",
+      workStart: "09:00",
+      workEnd: "18:00",
+      startTime: new Date("2026-12-14T02:00:00Z"),
+      endTime: new Date("2026-12-15T07:30:00Z"),
+      hours: 12,
+      ...overrides
+    },
+    "workSettings/default": {
+      workStart: "08:00",
+      workEnd: "17:00",
+      lunchStart: "12:00",
+      lunchEnd: "13:00",
+      specialClosureDates: [{ date: "2026-12-15", closeTime: "15:00" }],
+      typhoonDays: [
+        { date: "2026-12-14", name: "中部颱風假", regions: ["central"] },
+        { date: "2026-12-15", name: "北部颱風假", regions: ["north"] }
+      ]
+    }
+  });
+}
+
+test("颱風假退回以核准當日工時為上限，同日只退一次，之後作廢只歸還剩餘時數", async () => {
+  const db = typhoonRefundFixture();
+  const handlers = handlersFor(db, { daily: [], guard: [] });
+  const auth = { uid: "actor" };
+  const requestId = "l1";
+  const date = "2026-12-15";
+
+  assert.deepEqual(await handlers.previewTyphoonLeaveRefund({ auth, data: { requestId } }), {
+    requestId, leaveType: "annual", originalHours: 12, refundedHours: 0, remainingHours: 12,
+    dates: [{ date, maxHours: 5 }], refunds: []
+  });
+  await assert.rejects(
+    () => handlers.refundTyphoonLeave({ auth, data: { requestId, date, hours: 5.01, reason: "確認停班" } }),
+    /最多可退回 5 小時/
+  );
+  assert.equal(db.documents.get("users/u1").annualLeaveHours, 44);
+
+  const result = await handlers.refundTyphoonLeave({ auth, data: { requestId, date, hours: 2.5, reason: "確認停班" } });
+  assert.deepEqual(result, { date, hours: 2.5, refundedHours: 2.5, remainingHours: 9.5, leaveType: "annual" });
+  assert.equal(db.documents.get("users/u1").annualLeaveHours, 46.5);
+  assert.equal(db.documents.get("users/u1").compensatoryLeaveHours, 20);
+  assert.equal(db.documents.get("leaveRequests/l1").hours, 12);
+  assert.equal(db.documents.get("leaveRequests/l1").status, "approved");
+
+  const after = await handlers.previewTyphoonLeaveRefund({ auth, data: { requestId } });
+  assert.deepEqual(after.dates, []);
+  assert.equal(after.refunds[0].actorId, "actor");
+  assert.equal(after.refunds[0].reason, "確認停班");
+  assert.match(after.refunds[0].refundedAt, /^\d{4}-\d{2}-\d{2}T/);
+  const audit = [...db.documents.entries()].filter(([path]) => path.startsWith("auditEvents/"));
+  assert.equal(audit.length, 1);
+  assert.equal(audit[0][1].action, "leave_request.typhoon_refunded");
+  assert.equal(audit[0][1].details.reason, "確認停班");
+  await assert.rejects(
+    () => handlers.refundTyphoonLeave({ auth, data: { requestId, date, hours: 1, reason: "再次退回" } }),
+    /已經退回過/
+  );
+
+  const voidResult = await handlers.voidApprovedLeave({ auth, data: { requestId, reason: "員工撤回其他時數" } });
+  assert.equal(voidResult.refundedHours, 9.5);
+  assert.equal(db.documents.get("users/u1").annualLeaveHours, 56);
+  assert.equal(db.documents.get("leaveRequests/l1").typhoonRefunds.length, 1);
+});
+
+test("颱風假退回拒絕非管理員、原先未扣日期及無法核對的跨日時數", async () => {
+  const auth = { uid: "actor" };
+  const requestId = "l1";
+  const date = "2026-12-15";
+  const payload = { auth, data: { requestId, date, hours: 1, reason: "確認停班" } };
+  const calls = { daily: [], guard: [] };
+  const db = typhoonRefundFixture({ hours: 7, typhoonExcludedDates: [date] });
+  const managerHandlers = handlersFor(db, calls, "manager");
+  await assert.rejects(() => managerHandlers.previewTyphoonLeaveRefund(payload), /只有管理員/);
+  await assert.rejects(() => managerHandlers.refundTyphoonLeave(payload), /只有管理員/);
+  const adminHandlers = handlersFor(db, calls);
+  assert.deepEqual((await adminHandlers.previewTyphoonLeaveRefund(payload)).dates, []);
+  await assert.rejects(() => adminHandlers.refundTyphoonLeave(payload), /沒有可退回的颱風假時數/);
+
+  const ambiguousDb = typhoonRefundFixture({ hours: 11 });
+  const ambiguousHandlers = handlersFor(ambiguousDb, calls);
+  await assert.rejects(() => ambiguousHandlers.previewTyphoonLeaveRefund(payload), /原核准時數.*不符/);
+  await assert.rejects(() => ambiguousHandlers.refundTyphoonLeave(payload), /原核准時數.*不符/);
+  assert.equal(ambiguousDb.documents.get("users/u1").annualLeaveHours, 44);
+  assert.equal([...ambiguousDb.documents.keys()].some((path) => path.startsWith("auditEvents/")), false);
+});
+
+test("補休退回只增加補休餘額，小數上限不超過實際重疊時數", async () => {
+  const db = typhoonRefundFixture({
+    leaveType: "compensatory", hours: 1,
+    startTime: new Date("2026-12-15T06:20:00Z"),
+    endTime: new Date("2026-12-15T07:20:00Z")
+  });
+  const { previewTyphoonLeaveRefund, refundTyphoonLeave } = handlersFor(db, { daily: [], guard: [] });
+  const auth = { uid: "actor" };
+  const requestId = "l1";
+  const date = "2026-12-15";
+  const reason = "核對提早下班前的停班時數";
+  const preview = await previewTyphoonLeaveRefund({ auth, data: { requestId } });
+  assert.deepEqual(preview.dates, [{ date, maxHours: 0.66 }]);
+  await assert.rejects(() => refundTyphoonLeave({ auth, data: { requestId, date, hours: 0.67, reason } }), /最多可退回 0.66 小時/);
+  await refundTyphoonLeave({ auth, data: { requestId, date, hours: 0.66, reason } });
+  assert.equal(db.documents.get("users/u1").annualLeaveHours, 44);
+  assert.equal(db.documents.get("users/u1").compensatoryLeaveHours, 20.66);
+});
 
 test("admin permanently deletes attendance, audits it and reopens its correction case", async () => {
   const db = fakeFirestore({

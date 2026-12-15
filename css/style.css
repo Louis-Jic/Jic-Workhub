@@ -946,7 +946,7 @@ body {
 
 .employee-filter-bar {
   display: grid;
-  grid-template-columns: minmax(220px, 1.4fr) repeat(3, minmax(120px, .8fr)) auto;
+  grid-template-columns: minmax(0, 1.4fr) repeat(4, minmax(0, .8fr)) auto;
   gap: 10px;
   align-items: end;
   padding: 12px;
@@ -1169,6 +1169,11 @@ body {
 .calendar-cell.is-rest-day {
   background: #fff1f2;
   box-shadow: inset 4px 0 0 #e11d48;
+}
+
+.calendar-cell.is-typhoon-day {
+  background: #eff8ff;
+  box-shadow: inset 4px 0 0 #0284c7;
 }
 
 .calendar-cell.is-weekend-rest {
@@ -1419,6 +1424,20 @@ body {
   border: 1px solid #86efac;
   background: #f0fdf4;
   color: #166534;
+}
+
+.calendar-day-status-typhoon,
+.calendar-legend-typhoon-day,
+.calendar-list-item.is-typhoon-day .calendar-list-date,
+.calendar-list-work-status-typhoon {
+  background: #e0f2fe;
+  color: #075985;
+  border-color: #7dd3fc;
+}
+
+.calendar-list-work-status-typhoon {
+  border-style: solid;
+  border-width: 1px;
 }
 
 .calendar-list-empty-day {

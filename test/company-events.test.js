@@ -97,7 +97,7 @@ test("管理員可輸入休假原因並在員工行事曆顯示", () => {
   assert.doesNotMatch(adminSource, /此文字會顯示在員工休假行事曆/);
   assert.match(calendarSource, /calendar-day-status-rest[\s\S]*?>\$\{escapeHtml\(reason\)\}<\/span>/);
   assert.doesNotMatch(calendarSource, /title="\$\{escapeHtml\(reason\)\}・不用上班"/);
-  assert.match(settingsHtml, /admin\.js\?v=20261215-1/);
+  assert.match(settingsHtml, /admin\.js\?v=20261215-2/);
 });
 
 test("行事曆使用同一個新版資源版本避免瀏覽器沿用舊配色", () => {
@@ -105,5 +105,5 @@ test("行事曆使用同一個新版資源版本避免瀏覽器沿用舊配色",
   const scriptVersion = calendarHtml.match(/calendar\.js\?v=([^"']+)/)?.[1];
   assert.ok(styleVersion);
   assert.equal(scriptVersion, styleVersion);
-  assert.equal(styleVersion, "20261006-8");
+  assert.equal(styleVersion, "20261215-2");
 });

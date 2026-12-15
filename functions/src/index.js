@@ -5,6 +5,7 @@ const { getFirestore, FieldValue, Timestamp } = require("firebase-admin/firestor
 const { HttpsError } = require("firebase-functions/v2/https");
 const { createSecurityRuntime } = require("./lib/security-runtime");
 const { createAdminHandlers } = require("./lib/admin-service");
+const { normalizeWorkRegion } = require("./lib/work-regions");
 const { attendanceState, recentDates, selectMissingAttendanceCandidates, validateCorrectionInsertion, validCheckoutCorrectionTime } = require("./lib/missing-attendance");
 const {
   canPunchOutsideWindow,
@@ -12,7 +13,7 @@ const {
   decideLocation,
   effectiveWorkEnd,
   earliestCheckInsByUserDate,
-  isRestDay,
+  findTyphoonDay,
   taipeiDateTime,
   todayKeyTaipei,
   workingMinutesBetween
@@ -45,6 +46,8 @@ exports.updateEmployee = callable(adminHandlers.updateEmployee);
 exports.reviewHrRequest = callable(adminHandlers.reviewHrRequest);
 exports.recalculateOvertimeRequest = callable(adminHandlers.recalculateOvertimeRequest);
 exports.voidApprovedLeave = callable(adminHandlers.voidApprovedLeave);
+exports.previewTyphoonLeaveRefund = callable(adminHandlers.previewTyphoonLeaveRefund);
+exports.refundTyphoonLeave = callable(adminHandlers.refundTyphoonLeave);
 exports.voidApprovedOvertime = callable(adminHandlers.voidApprovedOvertime);
 exports.saveWorkSettings = callable(adminHandlers.saveWorkSettings);
 exports.getAnnualCalendar = callable(adminHandlers.getAnnualCalendar);
@@ -89,7 +92,8 @@ exports.getCompanyEvents = callable(async function getCompanyEvents(request) {
 });
 
 exports.getTeamCalendar = callable(async function getTeamCalendar(request) {
-  await profileFor(request.auth.uid);
+  const viewer = await profileFor(request.auth.uid);
+  const workRegion = normalizeWorkRegion(viewer.workRegion);
   const [leaveSnap, attendanceSnap, settingsSnap, companyEventSnap, annualCalendarSnap] = await Promise.all([
     db.collection("leaveRequests").where("status", "==", "approved").get(),
     db.collection("attendance").where("type", "==", "checkIn").get(),
@@ -150,12 +154,18 @@ exports.getTeamCalendar = callable(async function getTeamCalendar(request) {
     }))
     .filter((item) => /^\d{4}-\d{2}-\d{2}$/.test(item.date))
     .filter((item) => ["holiday", "company_rest", "makeup_workday"].includes(item.type));
+  const typhoonDays = workRegion && Array.isArray(settings.typhoonDays) ? settings.typhoonDays
+    .filter((item) => Array.isArray(item?.regions) && item.regions.includes(workRegion))
+    .filter((item) => /^\d{4}-\d{2}-\d{2}$/.test(item.date))
+    .map((item) => ({ date: item.date, name: cleanText(item.name, 120) || "颱風假" })) : [];
   return {
     leaves,
     lateRecords,
     companyEvents,
     workCalendar: {
       days: calendarDays,
+      typhoonDays,
+      workRegion,
       restDays: (Array.isArray(settings.holidayDates) ? settings.holidayDates : [])
         .map((date) => cleanText(date, 10))
         .filter((date) => /^\d{4}-\d{2}-\d{2}$/.test(date)),
@@ -309,7 +319,8 @@ function scheduledHours(date, shift, settings) {
   return Number(((gross - overlapMinutes(start, end, lunchStart, lunchEnd)) / 60).toFixed(2));
 }
 
-function resolveStatusWithLeaves(type, at, date, shift, settings, leaveRows) {
+function resolveStatusWithLeaves(type, at, date, shift, settings, leaveRows, workRegion) {
+  if (findTyphoonDay(date, settings.typhoonDays, workRegion)) return "normal";
   const lunchStart = taipeiDateTime(date, settings.lunchStart || "12:00");
   const lunchEnd = taipeiDateTime(date, settings.lunchEnd || "13:00");
   if (type === "checkIn") {
@@ -335,8 +346,9 @@ async function rebuildAttendanceDaily(employee, date, settings) {
   const lastOut = state.openCheckIn ? null : state.lastCompletedOut;
   const shift = normalizedShift(employee, settings);
   const hours = calculateWorkHours(state.ordered, date, settings);
-  const expectedHours = scheduledHours(date, shift, settings);
-  const creditedLeaveHours = Number((leaveCoverageMinutes(
+  const typhoonDay = findTyphoonDay(date, settings.typhoonDays, employee.workRegion);
+  const expectedHours = typhoonDay ? 0 : scheduledHours(date, shift, settings);
+  const creditedLeaveHours = typhoonDay ? 0 : Number((leaveCoverageMinutes(
     taipeiDateTime(date, shift.workStart),
     taipeiDateTime(date, effectiveWorkEnd(date, shift, settings)),
     approvedLeaves,
@@ -344,10 +356,10 @@ async function rebuildAttendanceDaily(employee, date, settings) {
     settings
   ) / 60).toFixed(2));
   let status = "incomplete";
-  if (!state.ordered.length && !state.invalidCount) status = "missing";
+  if (!state.ordered.length && !state.invalidCount) status = typhoonDay ? "normal" : "missing";
   else if (!state.invalidCount && firstIn && lastOut) {
-    const checkInStatus = resolveStatusWithLeaves("checkIn", firstIn.timestamp, date, shift, settings, approvedLeaves);
-    const checkOutStatus = resolveStatusWithLeaves("checkOut", lastOut.timestamp, date, shift, settings, approvedLeaves);
+    const checkInStatus = resolveStatusWithLeaves("checkIn", firstIn.timestamp, date, shift, settings, approvedLeaves, employee.workRegion);
+    const checkOutStatus = resolveStatusWithLeaves("checkOut", lastOut.timestamp, date, shift, settings, approvedLeaves, employee.workRegion);
     status = checkInStatus === "late" ? "late"
       : checkOutStatus === "earlyLeave" ? "earlyLeave"
         : hours + creditedLeaveHours >= expectedHours ? "normal" : "workTimeNotEnough";
@@ -420,7 +432,7 @@ exports.punch = callable(async function punch(request) {
     && rows.some((row) => row.type === "checkIn" && timestampDate(row.timestamp) <= now);
   const status = hasEarlierCheckIn
     ? "normal"
-    : resolveStatusWithLeaves(type, now, date, shift, settings, approvedLeaves);
+    : resolveStatusWithLeaves(type, now, date, shift, settings, approvedLeaves, employee.workRegion);
   const exceptionRef = db.doc(`attendanceExceptions/${date}_${employee.id}${type === "checkOut" ? "_checkOut" : ""}`);
   let exceptionSnap = await exceptionRef.get();
   if (!exceptionSnap.exists && type === "checkOut") {
@@ -661,7 +673,7 @@ exports.reviewException = callable(async function reviewException(request) {
           latitude: null,
           longitude: null,
           locationDecision: "manager_approved_exception",
-          status: resolveStatusWithLeaves(missingType, validation.timestamp, date, shift, settings, approvedLeaves),
+          status: resolveStatusWithLeaves(missingType, validation.timestamp, date, shift, settings, approvedLeaves, employee.workRegion),
           source: "manager_approved_exception",
           manualCorrection: true,
           correctionReason: current.reason || note || "主管核准缺卡補登",
@@ -827,7 +839,7 @@ exports.createManualCorrection = callable(async function createManualCorrection(
       latitude: null,
       longitude: null,
       locationDecision: "manual_correction",
-      status: hasEarlierCheckIn ? "normal" : resolveStatusWithLeaves(type, validation.timestamp, date, shift, settings, approvedLeaves),
+      status: hasEarlierCheckIn ? "normal" : resolveStatusWithLeaves(type, validation.timestamp, date, shift, settings, approvedLeaves, employee.workRegion),
       source: "admin_manual_correction",
       manualCorrection: true,
       correctionReason: reason,

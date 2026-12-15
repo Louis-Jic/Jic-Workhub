@@ -20,6 +20,10 @@ function belongsToYear(date, year) {
   return typeof date === "string" && date.startsWith(`${year}-`);
 }
 
+function projectedTyphoonDays(settings) {
+  return Array.isArray(settings.typhoonDays) ? settings.typhoonDays : [];
+}
+
 function legacyCalendar(year, settings) {
   const holidays = (Array.isArray(settings.holidayDates) ? settings.holidayDates : [])
     .filter((date) => belongsToYear(date, year));
@@ -41,18 +45,22 @@ function calendarSnapshotState(year, yearSnap, settingsSnap) {
   const data = yearSnap.exists ? yearSnap.data() : legacyCalendar(year, settings);
   const days = Array.isArray(data.days) ? data.days : [];
   const specialClosures = Array.isArray(data.specialClosures) ? data.specialClosures : [];
+  const typhoonDays = Array.isArray(data.typhoonDays) ? data.typhoonDays
+    : projectedTyphoonDays(settings).filter((item) => belongsToYear(item?.date, year));
   const updateTime = yearSnap.updateTime;
   const revision = fingerprint({
     year,
     exists: yearSnap.exists,
     updateTime: updateTime ? { seconds: String(updateTime.seconds), nanoseconds: updateTime.nanoseconds } : null,
-    data: yearSnap.exists ? data : { days, specialClosures }
+    data: yearSnap.exists ? data : { days, specialClosures },
+    typhoonDays
   });
   return {
     year,
     days,
     specialClosures,
-    migrated: !yearSnap.exists && (days.length > 0 || specialClosures.length > 0),
+    typhoonDays,
+    migrated: !yearSnap.exists && (days.length > 0 || specialClosures.length > 0 || typhoonDays.length > 0),
     revision
   };
 }
@@ -64,15 +72,18 @@ function officialImportPreview(calendar, source, settings = {}) {
   const conflictDays = [...calendar.days, ...legacy.days.filter((item) => !occupiedDays.has(item.date))];
   const conflictClosures = [...calendar.specialClosures,
     ...legacy.specialClosures.filter((item) => !occupiedClosures.has(item.date))];
+  const projected = projectedTyphoonDays(settings).filter((item) => belongsToYear(item?.date, calendar.year));
+  const typhoonByDate = new Map([...projected, ...(calendar.typhoonDays || [])].map((item) => [item.date, item]));
   const additions = [];
   const conflicts = [];
   let unchangedCount = 0;
   for (const holiday of source.holidays) {
     const existingDays = conflictDays.filter((item) => item.date === holiday.date);
     const existingClosure = conflictClosures.find((item) => item.date === holiday.date);
-    if (!existingDays.length && !existingClosure) {
+    const existingTyphoon = typhoonByDate.get(holiday.date);
+    if (!existingDays.length && !existingClosure && !existingTyphoon) {
       additions.push({ ...holiday });
-    } else if (!existingClosure && existingDays.every((item) => item.type === "holiday"
+    } else if (!existingClosure && !existingTyphoon && existingDays.every((item) => item.type === "holiday"
       && String(item.name || "").trim() === holiday.name)) {
       unchangedCount += 1;
     } else {
@@ -80,7 +91,8 @@ function officialImportPreview(calendar, source, settings = {}) {
         date: holiday.date,
         name: holiday.name,
         ...(existingDays.length ? { existingDay: { ...existingDays[0] } } : {}),
-        ...(existingClosure ? { existingClosure: { ...existingClosure } } : {})
+        ...(existingClosure ? { existingClosure: { ...existingClosure } } : {}),
+        ...(existingTyphoon ? { existingTyphoon: { ...existingTyphoon } } : {})
       });
     }
   }
@@ -96,7 +108,8 @@ function officialImportPreview(calendar, source, settings = {}) {
         holidayDates: (Array.isArray(settings.holidayDates) ? settings.holidayDates : []).filter((date) => belongsToYear(date, calendar.year)),
         makeupWorkDates: (Array.isArray(settings.makeupWorkDates) ? settings.makeupWorkDates : []).filter((date) => belongsToYear(date, calendar.year)),
         specialClosureDates: (Array.isArray(settings.specialClosureDates) ? settings.specialClosureDates : [])
-          .filter((item) => belongsToYear(item?.date, calendar.year))
+          .filter((item) => belongsToYear(item?.date, calendar.year)),
+        typhoonDays: projected
       },
       sourceUrl: source.sourceUrl,
       holidays: source.holidays
@@ -122,6 +135,8 @@ function projectManagedCalendars(settings, calendars) {
   const managedYears = new Set(calendars.map((calendar) => calendar.year));
   const allDays = calendars.flatMap((calendar) => Array.isArray(calendar.days) ? calendar.days : []);
   const allClosures = calendars.flatMap((calendar) => Array.isArray(calendar.specialClosures) ? calendar.specialClosures : []);
+  const typhoonCalendars = calendars.filter((calendar) => Array.isArray(calendar.typhoonDays));
+  const typhoonYears = new Set(typhoonCalendars.map((calendar) => calendar.year));
   const unmanaged = (date) => isCalendarDate(date) && !managedYears.has(date.slice(0, 4));
   const holidayDates = [
     ...(Array.isArray(settings.holidayDates) ? settings.holidayDates : []).filter(unmanaged),
@@ -137,7 +152,11 @@ function projectManagedCalendars(settings, calendars) {
   ].filter((item) => isCalendarDate(item?.date) && TIME_PATTERN.test(item.time || item.closeTime || ""))
     .map((item) => ({ date: item.date, closeTime: item.time || item.closeTime, reason: String(item.reason || "").trim().slice(0, 200) }))
     .sort((a, b) => a.date.localeCompare(b.date));
-  return { holidayDates: [...new Set(holidayDates)].sort(), makeupWorkDates: [...new Set(makeupWorkDates)].sort(), specialClosureDates };
+  const typhoonDays = [
+    ...projectedTyphoonDays(settings).filter((item) => isCalendarDate(item?.date) && !typhoonYears.has(item.date.slice(0, 4))),
+    ...typhoonCalendars.flatMap((calendar) => calendar.typhoonDays)
+  ].filter((item) => isCalendarDate(item?.date)).sort((a, b) => a.date.localeCompare(b.date));
+  return { holidayDates: [...new Set(holidayDates)].sort(), makeupWorkDates: [...new Set(makeupWorkDates)].sort(), specialClosureDates, typhoonDays };
 }
 
 module.exports = { calendarSnapshotState, officialImportPreview, appendHolidayProjection, projectManagedCalendars };

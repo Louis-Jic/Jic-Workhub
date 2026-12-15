@@ -1,4 +1,5 @@
 import { requireAuth, bindLogout, mountPageShell, qs, leaveTypeLabel, callSecureFunction } from "./app.js";
+import { workRegionLabel } from "./work-regions.js";
 
 mountPageShell("休假行事曆", "檢視已核准請假的團隊排程");
 await requireAuth();
@@ -18,6 +19,7 @@ qs("#pageContent").innerHTML = `
         <span class="badge calendar-legend calendar-legend-meeting">會議</span>
         <span class="badge calendar-legend calendar-legend-holiday">假日公告</span>
         <span class="badge calendar-legend calendar-legend-rest-day">休假日・不用上班</span>
+        <span class="badge calendar-legend calendar-legend-typhoon-day" id="calendarTyphoonLegend" hidden></span>
         <span class="badge calendar-legend calendar-legend-makeup-day">補班日</span>
       </div>
       <div class="calendar-month-controls d-flex align-items-center gap-2 flex-wrap">
@@ -68,6 +70,12 @@ const configuredMakeupWorkDays = new Set(Array.isArray(teamCalendar?.workCalenda
 const configuredDayDetails = new Map((Array.isArray(teamCalendar?.workCalendar?.days) ? teamCalendar.workCalendar.days : [])
   .filter((item) => /^\d{4}-\d{2}-\d{2}$/.test(item?.date || ""))
   .map((item) => [item.date, item]));
+const configuredTyphoonDays = new Map((teamCalendar?.workCalendar?.typhoonDays || [])
+  .map((item) => [item.date, item]));
+const typhoonLabel = `颱風假・${workRegionLabel(teamCalendar?.workCalendar?.workRegion)}`;
+const typhoonLegend = qs("#calendarTyphoonLegend");
+typhoonLegend.textContent = typhoonLabel;
+typhoonLegend.hidden = configuredTyphoonDays.size === 0;
 
 qs("#prevMonthBtn").addEventListener("click", () => {
   visibleMonth = new Date(visibleMonth.getFullYear(), visibleMonth.getMonth() - 1, 1);
@@ -166,10 +174,11 @@ function renderLeaveCalendar(year, month, monthStart, monthEnd, events, companyE
     const isToday = sameDate(date, new Date());
     const todayLabel = isToday ? '<span class="calendar-today-label" aria-hidden="true">今天</span>' : "";
     const workDay = workDayInfo(date, dateKey);
-    const { isRestDay, isMakeupWorkDay, isWeekendRest } = workDay;
+    const { isRestDay, isMakeupWorkDay, isWeekendRest, isTyphoonDay } = workDay;
+    const dayClasses = `${isToday ? " is-today" : ""}${isRestDay && !isWeekendRest ? " is-rest-day" : ""}${isWeekendRest ? " is-weekend-rest" : ""}${isMakeupWorkDay ? " is-makeup-work-day" : ""}${isTyphoonDay ? " is-typhoon-day" : ""}`;
     const dayEvents = events.filter((item) => isEventOnDate(item, date));
     const dayCompanyEvents = companyEvents.filter((item) => isCompanyEventOnDate(item, dateKey));
-    cells.push(`<div class="calendar-cell${isToday ? " is-today" : ""}${isRestDay && !isWeekendRest ? " is-rest-day" : ""}${isWeekendRest ? " is-weekend-rest" : ""}${isMakeupWorkDay ? " is-makeup-work-day" : ""}" data-calendar-date="${dateKey}"${isToday ? ' aria-current="date"' : ""}>
+    cells.push(`<div class="calendar-cell${dayClasses}" data-calendar-date="${dateKey}"${isToday ? ' aria-current="date"' : ""}>
       <div class="calendar-day-heading">
         <span class="calendar-day-label"><span class="fw-semibold">${day}</span>${todayLabel}</span>
         ${workDayStatusHtml(workDay)}
@@ -179,7 +188,7 @@ function renderLeaveCalendar(year, month, monthStart, monthEnd, events, companyE
     </div>`);
 
     if (dayEvents.length || dayCompanyEvents.length || isToday || isRestDay || isMakeupWorkDay) {
-      listItems.push(`<div class="calendar-list-item${isToday ? " is-today" : ""}${isRestDay && !isWeekendRest ? " is-rest-day" : ""}${isWeekendRest ? " is-weekend-rest" : ""}${isMakeupWorkDay ? " is-makeup-work-day" : ""}" data-calendar-date="${dateKey}"${isToday ? ' aria-current="date"' : ""}>
+      listItems.push(`<div class="calendar-list-item${dayClasses}" data-calendar-date="${dateKey}"${isToday ? ' aria-current="date"' : ""}>
         <div class="calendar-list-date">
           <span class="calendar-list-day">${day}</span>
           <span class="calendar-list-week">${days[date.getDay()]}</span>
@@ -207,6 +216,10 @@ function renderLeaveCalendar(year, month, monthStart, monthEnd, events, companyE
 }
 
 function workDayInfo(date, dateKey) {
+  const typhoonDay = configuredTyphoonDays.get(dateKey);
+  if (typhoonDay) {
+    return { isRestDay: true, isMakeupWorkDay: false, isWeekendRest: false, isTyphoonDay: true, reason: typhoonDay.name };
+  }
   const configured = configuredDayDetails.get(dateKey);
   const isMakeupWorkDay = configuredMakeupWorkDays.has(dateKey) || configured?.type === "makeup_workday";
   if (isMakeupWorkDay) {
@@ -221,14 +234,16 @@ function workDayInfo(date, dateKey) {
   return { isRestDay, isMakeupWorkDay: false, isWeekendRest: isWeekend && !isConfiguredRestDay, reason };
 }
 
-function workDayStatusHtml({ isRestDay, isMakeupWorkDay, isWeekendRest, reason }) {
+function workDayStatusHtml({ isRestDay, isMakeupWorkDay, isWeekendRest, isTyphoonDay, reason }) {
+  if (isTyphoonDay) return `<span class="calendar-day-status calendar-day-status-typhoon" title="${escapeHtml(reason)}">${escapeHtml(typhoonLabel)}</span>`;
   if (isWeekendRest) return "";
   if (isRestDay) return `<span class="calendar-day-status calendar-day-status-rest" title="${escapeHtml(reason)}">${escapeHtml(reason)}</span>`;
   if (isMakeupWorkDay) return `<span class="calendar-day-status calendar-day-status-makeup" title="${escapeHtml(reason)}・需要上班">${escapeHtml(reason)}</span>`;
   return "";
 }
 
-function workDayStatusListHtml({ isRestDay, isMakeupWorkDay, isWeekendRest, reason }) {
+function workDayStatusListHtml({ isRestDay, isMakeupWorkDay, isWeekendRest, isTyphoonDay, reason }) {
+  if (isTyphoonDay) return `<div class="calendar-list-work-status calendar-list-work-status-typhoon"><strong>${escapeHtml(typhoonLabel)}</strong><span>${escapeHtml(reason === "颱風假" ? "不用上班" : reason)}</span></div>`;
   if (isWeekendRest) return '<div class="calendar-list-work-status calendar-list-work-status-weekend"><strong>週末休息</strong><span>不用上班</span></div>';
   if (isRestDay) return `<div class="calendar-list-work-status calendar-list-work-status-rest"><strong>${escapeHtml(reason)}</strong><span>今天不用上班</span></div>`;
   if (isMakeupWorkDay) return `<div class="calendar-list-work-status calendar-list-work-status-makeup"><strong>${escapeHtml(reason)}</strong><span>今天需要上班</span></div>`;

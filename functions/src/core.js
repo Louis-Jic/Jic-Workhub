@@ -1,5 +1,7 @@
 "use strict";
 
+const { normalizeWorkRegion } = require("./lib/work-regions");
+
 const TAIPEI_OFFSET_MS = 8 * 60 * 60 * 1000;
 
 function taipeiParts(value = new Date()) {
@@ -144,7 +146,14 @@ function canPunchOutsideWindow(profile = {}) {
   return profile.workMode === "field";
 }
 
-function isRestDay(dateKey, settings = {}) {
+function findTyphoonDay(date, rows, workRegion) {
+  const region = normalizeWorkRegion(workRegion);
+  if (!region || !Array.isArray(rows)) return null;
+  return rows.find((item) => item?.date === date && Array.isArray(item.regions) && item.regions.includes(region)) || null;
+}
+
+function isRestDay(dateKey, settings = {}, workRegion) {
+  if (findTyphoonDay(dateKey, settings.typhoonDays, workRegion)) return true;
   const makeupWorkDates = new Set(Array.isArray(settings.makeupWorkDates) ? settings.makeupWorkDates : []);
   if (makeupWorkDates.has(dateKey)) return false;
   const noon = taipeiDateTime(dateKey, "12:00");
@@ -249,6 +258,7 @@ module.exports = {
   decideLocation,
   effectiveWorkEnd,
   earliestCheckInsByUserDate,
+  findTyphoonDay,
   haversineMeters,
   isRestDay,
   resolvePunchStatus,
