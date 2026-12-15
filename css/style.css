@@ -1436,6 +1436,22 @@ body {
   background: #f8fafc;
 }
 
+.calendar-list-item.is-today > .calendar-list-date {
+  box-shadow: 0 0 0 1px rgb(31 111 235 / 42%);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .calendar-list-item.is-today > .calendar-list-date {
+    animation: calendar-today-frame-pulse 1.8s ease-in-out 2;
+  }
+}
+
+@keyframes calendar-today-frame-pulse {
+  50% {
+    box-shadow: 0 0 0 3px rgb(31 111 235 / 38%);
+  }
+}
+
 .calendar-list-day {
   display: block;
   font-size: 1.35rem;
