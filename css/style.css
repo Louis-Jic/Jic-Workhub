@@ -854,6 +854,10 @@ body {
   gap: 12px;
 }
 
+.attendance-exception-fields.is-reason-only {
+  grid-template-columns: minmax(0, 1fr);
+}
+
 .attendance-exception-fields label {
   display: grid;
   gap: 5px;

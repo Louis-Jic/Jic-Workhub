@@ -23,7 +23,7 @@ import { callSecureFunction } from "./app.js";
 import { acquirePunchLocation } from "./services/geolocation-service.js";
 import { submitPunch } from "./services/attendance-service.js";
 import { findSpecialClosure, findTyphoonDay } from "./work-schedule.js";
-import { explicitCorrectionTime } from "./attendance-exception-time.js";
+import { exceptionRequiresActualTime, explicitCorrectionTime } from "./attendance-exception-time.js";
 import { analyzeAttendanceSequence } from "./attendance-sequence.js";
 
 mountPageShell("出勤打卡", "GPS 簽到簽退與每日工時判定");
@@ -109,7 +109,7 @@ qs("#pageContent").innerHTML = `
         <div class="attendance-exception-header">
           <div>
             <h2 class="h5 mb-1">未打卡處理</h2>
-            <div class="small muted">填寫實際到達或離開時間與原因後，送交主管審核。</div>
+            <div class="small muted">請填寫原因及適用的實際時間，再送交主管審核。</div>
           </div>
           <div class="d-flex align-items-center gap-2"><span class="attendance-exception-count" id="exceptionCount">0 筆待處理</span>
             <button class="btn btn-sm btn-outline-secondary" id="exceptionCloseBtn" type="button">收合</button></div>
@@ -580,6 +580,7 @@ function employeeExceptionCard(row, index, editable) {
     : row.status === "approved" ? "is-approved" : row.status === "rejected" ? "is-rejected" : "";
   const missingType = row.missingType === "checkOut" ? "checkOut" : "checkIn";
   const scheduledTime = missingType === "checkOut" ? row.workEnd || "18:00" : row.workStart || "09:00";
+  const requiresTime = exceptionRequiresActualTime(row.reasonCategory);
   return `<details class="attendance-exception-case ${statusClass}" data-case-date="${escapeHtml(row.date)}" data-missing-type="${missingType}"${editable && index === 0 ? " open" : ""}>
     <summary class="attendance-exception-summary">
       <time datetime="${escapeHtml(row.date)}">${formatExceptionDate(row.date)}</time>
@@ -593,16 +594,16 @@ function employeeExceptionCard(row, index, editable) {
     <div class="attendance-exception-body">
       ${row.reviewNote ? `<div class="attendance-exception-reply"><strong>主管回覆</strong><span>${escapeHtml(row.reviewNote)}</span></div>` : ""}
       ${editable ? `<form data-exception-form>
-        <div class="attendance-exception-fields">
+        <div class="attendance-exception-fields${requiresTime ? "" : " is-reason-only"}">
           <label>
             <span>${missingType === "checkOut" ? "未簽退原因" : "未簽到原因"}</span>
             <select class="form-select" name="category" required>
               ${exceptionCategoryOptions(row.reasonCategory || "")}
             </select>
           </label>
-          <label>
+          <label data-exception-time-field${requiresTime ? "" : ' class="d-none"'}>
             <span>${missingType === "checkOut" ? "實際離開時間" : "實際到達時間"}</span>
-            <input class="form-control" type="time" name="requestedTime" value="${escapeHtml(explicitCorrectionTime(row))}" required>
+            <input class="form-control" type="time" name="requestedTime" value="${requiresTime ? escapeHtml(explicitCorrectionTime(row)) : ""}"${requiresTime ? " required" : " disabled"}>
             <small class="muted">請填寫實際時間，班別時間僅供參考。</small>
           </label>
           <label class="attendance-exception-reason">
@@ -616,7 +617,7 @@ function employeeExceptionCard(row, index, editable) {
         </div>
       </form>` : `<dl class="attendance-exception-facts">
         <div><dt>填報原因</dt><dd>${escapeHtml(exceptionCategoryLabels[row.reasonCategory] || row.reasonCategory || "未分類")}</dd></div>
-        <div><dt>${missingType === "checkOut" ? "實際離開" : "實際到達"}</dt><dd>${escapeHtml(explicitCorrectionTime(row) || "尚未填寫")}</dd></div>
+        ${requiresTime ? `<div><dt>${missingType === "checkOut" ? "實際離開" : "實際到達"}</dt><dd>${escapeHtml(explicitCorrectionTime(row) || "尚未填寫")}</dd></div>` : ""}
         <div><dt>補充說明</dt><dd>${escapeHtml(row.reason || "尚無說明")}</dd></div>
       </dl>`}
     </div>
@@ -699,6 +700,17 @@ async function renderExceptions() {
   });
 
   qs("#exceptionList").querySelectorAll("[data-exception-form]").forEach((form) => {
+    const categoryInput = form.elements.category;
+    const timeInput = form.elements.requestedTime;
+    const timeField = form.querySelector("[data-exception-time-field]");
+    const fields = timeField.parentElement;
+    categoryInput.addEventListener("change", () => {
+      const requiresTime = exceptionRequiresActualTime(categoryInput.value);
+      fields.classList.toggle("is-reason-only", !requiresTime);
+      timeField.classList.toggle("d-none", !requiresTime);
+      timeInput.disabled = !requiresTime;
+      timeInput.required = requiresTime;
+    });
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
       const card = form.closest("[data-case-date]");
@@ -708,8 +720,8 @@ async function renderExceptions() {
         await callSecureFunction("submitExceptionReason", {
           date: card.dataset.caseDate,
           missingType: card.dataset.missingType,
-          category: form.elements.category.value,
-          requestedTime: form.elements.requestedTime.value,
+          category: categoryInput.value,
+          ...(exceptionRequiresActualTime(categoryInput.value) ? { requestedTime: timeInput.value } : {}),
           reason: form.elements.reason.value.trim()
         });
         showToast("原因已送交主管審核", "success");

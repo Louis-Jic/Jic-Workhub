@@ -59,6 +59,22 @@ function validateCorrectionInsertion(rows, { date, time, type, now = new Date() 
   return { valid: true, timestamp, previous, next };
 }
 
+function validateReasonOnlyException(rows, { date, type, now = new Date() }) {
+  const invalid = (message, code = "failed-precondition") => ({ valid: false, code, message });
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date || "") || !["checkIn", "checkOut"].includes(type)) {
+    return invalid("請選擇有效的日期與漏打卡類型。", "invalid-argument");
+  }
+  const dayStart = taipeiDateTime(date, "00:00");
+  if (Number.isNaN(dayStart.getTime()) || todayKeyTaipei(dayStart) !== date || dayStart > now) {
+    return invalid("請選擇有效且不晚於今天的日期。", "invalid-argument");
+  }
+  const state = attendanceState(rows);
+  if (state.invalidCount) return invalid("當日有無效的打卡時間，請先確認原始紀錄。");
+  if (type === "checkIn" && state.firstIn) return invalid("該日期已有簽到紀錄，請重新載入。");
+  if (type === "checkOut" && !state.openCheckIn) return invalid("該日期沒有未簽退的簽到，請重新載入。");
+  return { valid: true, openCheckIn: state.openCheckIn };
+}
+
 function selectMissingAttendanceCandidates({ dates, now, employee, settings, shift, attendance, leaves, leaveCoversShift }) {
   return dates.flatMap((date) => {
     const regionalTyphoonDay = findTyphoonDay(date, settings.typhoonDays, employee.workRegion);
@@ -87,4 +103,4 @@ function validCheckoutCorrectionTime(rows, date, time) {
     && validation.previous?.timestamp.getTime() === state.openCheckIn.timestamp.getTime());
 }
 
-module.exports = { attendanceState, recentDates, selectMissingAttendanceCandidates, validateCorrectionInsertion, validCheckoutCorrectionTime };
+module.exports = { attendanceState, recentDates, selectMissingAttendanceCandidates, validateCorrectionInsertion, validateReasonOnlyException, validCheckoutCorrectionTime };

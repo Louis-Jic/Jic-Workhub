@@ -11,7 +11,7 @@ import {
   refreshAdminPendingBadges,
   showToast
 } from "./app.js";
-import { explicitCorrectionTime } from "./attendance-exception-time.js";
+import { exceptionRequiresActualTime, explicitCorrectionTime } from "./attendance-exception-time.js";
 
 const statusLabels = {
   pending_employee_reason: "待員工填原因",
@@ -153,11 +153,12 @@ async function renderAttendanceSecurity(profile, content) {
 function caseHtml(row, profile, isOpen = false) {
   const pendingReview = row.status === "pending_manager_review";
   const missingType = row.missingType === "checkOut" ? "checkOut" : "checkIn";
-  const correctionTime = explicitCorrectionTime(row);
+  const requiresTime = exceptionRequiresActualTime(row.reasonCategory);
+  const correctionTime = requiresTime ? explicitCorrectionTime(row) : "";
   const group = pendingReview || row.status === "needs_more_info" ? "attention" : "completed";
   const searchableText = [
     row.date, row.userName, row.userId, row.department, row.shiftName, row.workStart,
-    row.reason, statusLabels[row.status] || row.status
+    row.reason, !requiresTime ? "請假尚待核准" : "", statusLabels[row.status] || row.status
   ].filter(Boolean).join(" ").toLocaleLowerCase("zh-Hant");
   const statusTone = pendingReview ? "warning"
     : row.status === "approved" ? "success"
@@ -178,23 +179,24 @@ function caseHtml(row, profile, isOpen = false) {
     <div class="exception-case-body">
       <div class="exception-case-facts">
         <div><span>${missingType === "checkOut" ? "未簽退原因" : "未簽到原因"}</span><strong>${escapeHtml(row.reason || "尚未填寫")}</strong></div>
+        ${!requiresTime ? `<div><span>原因分類</span><strong>請假尚待核准</strong></div>` : ""}
         ${row.laterPunchAt ? `<div><span>後續打卡</span><strong>${fmtDateTime(row.laterPunchAt)}（${row.laterPunchType === "checkIn" ? "簽到" : "簽退"}）</strong></div>` : ""}
         ${row.reviewNote ? `<div><span>審核備註</span><strong>${escapeHtml(row.reviewNote)}</strong></div>` : ""}
       </div>
     ${pendingReview ? `<div class="row g-2 mt-1">
-      <div class="col-md-2"><input class="form-control form-control-sm" type="time" data-correction-time value="${escapeHtml(correctionTime)}" aria-label="補登${missingType === "checkOut" ? "簽退" : "簽到"}實際時間" required><small class="muted">確認實際時間後再核准</small></div>
+      ${requiresTime ? `<div class="col-md-2"><input class="form-control form-control-sm" type="time" data-correction-time value="${escapeHtml(correctionTime)}" aria-label="補登${missingType === "checkOut" ? "簽退" : "簽到"}實際時間" required><small class="muted">確認實際時間後再核准</small></div>` : `<div class="col-12 small muted">這裡核准的是未打卡原因，請假單仍須在請假審核處理。</div>`}
       <div class="col-md-5"><input class="form-control form-control-sm" data-review-note placeholder="審核備註或要求補充內容"></div>
       <div class="col-md-5 d-flex gap-1 flex-wrap">
-        <button class="btn btn-sm btn-success" data-review-decision="approved">核准並補${missingType === "checkOut" ? "簽退" : "簽到"}</button>
+        <button class="btn btn-sm btn-success" data-review-decision="approved">${requiresTime ? `核准並補${missingType === "checkOut" ? "簽退" : "簽到"}` : "核准原因"}</button>
         <button class="btn btn-sm btn-outline-warning" data-review-decision="needs_more_info">要求補充</button>
         <button class="btn btn-sm btn-outline-danger" data-review-decision="rejected">駁回</button>
       </div>
     </div>` : ""}
-    ${row.status === "approved" && !row.manualCorrectionRecordId ? `<div class="d-flex gap-2 align-items-center mt-2" data-approved-repair>
+    ${requiresTime && row.status === "approved" && !row.manualCorrectionRecordId ? `<div class="d-flex gap-2 align-items-center mt-2" data-approved-repair>
       <input class="form-control form-control-sm" style="max-width: 9rem" type="time" value="${escapeHtml(correctionTime)}" aria-label="補回${missingType === "checkOut" ? "簽退" : "簽到"}時間">
       <button class="btn btn-sm btn-outline-primary" type="button" data-repair-approved>補回出勤表</button>
     </div>` : ""}
-    ${profile.role === "admin" && ["approved", "rejected", "overdue", "pending_manager_review"].includes(row.status) ? manualCorrectionHtml(row) : ""}
+    ${requiresTime && profile.role === "admin" && ["approved", "rejected", "overdue", "pending_manager_review"].includes(row.status) ? manualCorrectionHtml(row) : ""}
     </div>
   </details>`;
 }
@@ -286,17 +288,20 @@ function bindCaseReviews(host, profile) {
     button.addEventListener("click", async () => {
       const card = button.closest("[data-review-case]");
       const timeInput = card.querySelector("[data-correction-time]");
-      if (button.dataset.reviewDecision === "approved" && !timeInput?.reportValidity()) return;
+      if (button.dataset.reviewDecision === "approved" && timeInput && !timeInput.reportValidity()) return;
       const buttons = card.querySelectorAll("[data-review-decision]");
       buttons.forEach((item) => { item.disabled = true; });
       try {
-        await callSecureFunction("reviewException", {
+        const result = await callSecureFunction("reviewException", {
           caseId: card.dataset.reviewCase,
           decision: button.dataset.reviewDecision,
           note: card.querySelector("[data-review-note]").value.trim(),
-          correctionTime: card.querySelector("[data-correction-time]")?.value || ""
+          ...(timeInput ? { correctionTime: timeInput.value } : {})
         });
-        showToast(button.dataset.reviewDecision === "approved" ? "已核准並補回出勤表" : "審核結果已記錄", "success");
+        const message = button.dataset.reviewDecision === "approved"
+          ? (result.recordId ? "已核准並補回出勤表" : "已核准未打卡原因")
+          : "審核結果已記錄";
+        showToast(message, "success");
         persistAttendanceSecurityState(host);
         await refreshAdminPendingBadges(profile);
         document.dispatchEvent(new CustomEvent("attendance-data-updated"));

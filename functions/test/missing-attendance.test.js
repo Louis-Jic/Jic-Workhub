@@ -4,7 +4,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
-const { attendanceState, recentDates, selectMissingAttendanceCandidates, validateCorrectionInsertion, validCheckoutCorrectionTime } = require("../src/lib/missing-attendance");
+const { attendanceState, recentDates, selectMissingAttendanceCandidates, validateCorrectionInsertion, validateReasonOnlyException, validCheckoutCorrectionTime } = require("../src/lib/missing-attendance");
 const { calculateWorkHours } = require("../src/core");
 
 const employee = { id: "u1" };
@@ -149,6 +149,22 @@ test("實際時間必填，拒絕無效日期、時間與未來補登", () => {
   assert.equal(validate("2026-02-30", "09:00").valid, false);
   assert.equal(validate("2026-10-13", "19:01").valid, false);
   assert.equal(validate("2026-10-13", "09:00").valid, true);
+});
+
+test("請假尚待核准可以不填實際時間，仍須有對應的未打卡狀態", () => {
+  const date = "2026-10-13";
+  const now = new Date(`${date}T19:00:00+08:00`);
+  const checkIn = punch(date, "checkIn", "09:00");
+  const checkOut = punch(date, "checkOut", "18:00");
+  const validate = (rows, type) => validateReasonOnlyException(rows, { date, type, now });
+  assert.equal(validate([], "checkIn").valid, true);
+  assert.equal(validate([checkIn], "checkIn").valid, false);
+  assert.equal(validate([], "checkOut").valid, false);
+  assert.equal(validate([checkIn], "checkOut").openCheckIn.id, checkIn.id);
+  assert.equal(validate([checkIn, checkOut], "checkOut").valid, false);
+  for (const invalidDate of ["2026-02-30", "2026-10-14"]) {
+    assert.equal(validateReasonOnlyException([], { date: invalidDate, type: "checkIn", now }).code, "invalid-argument");
+  }
 });
 
 test("Firestore Timestamp 排序可識別最後簽到，無效原始時間不能靜默補登", () => {

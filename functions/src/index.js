@@ -6,7 +6,7 @@ const { HttpsError } = require("firebase-functions/v2/https");
 const { createSecurityRuntime } = require("./lib/security-runtime");
 const { createAdminHandlers } = require("./lib/admin-service");
 const { normalizeWorkRegion } = require("./lib/work-regions");
-const { attendanceState, recentDates, selectMissingAttendanceCandidates, validateCorrectionInsertion, validCheckoutCorrectionTime } = require("./lib/missing-attendance");
+const { attendanceState, recentDates, selectMissingAttendanceCandidates, validateCorrectionInsertion, validateReasonOnlyException, validCheckoutCorrectionTime } = require("./lib/missing-attendance");
 const {
   canPunchOutsideWindow,
   calculateWorkHours,
@@ -507,10 +507,14 @@ exports.submitExceptionReason = callable(async function submitExceptionReason(re
   const caseId = `${date}_${employee.id}${missingType === "checkOut" ? "_checkOut" : ""}`;
   const category = cleanText(request.data?.category, 40);
   const reason = cleanText(request.data?.reason, 1000);
-  const requestedTime = cleanText(request.data?.requestedTime, 20);
+  const reasonOnly = category === "leave_pending";
+  const requestedTime = reasonOnly ? "" : cleanText(request.data?.requestedTime, 20);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !["forgot", "device_failure", "fieldwork", "leave_pending", "other"].includes(category)
-    || !reason || !/^([01]\d|2[0-3]):[0-5]\d$/.test(requestedTime)) {
-    throw new HttpsError("invalid-argument", "請選擇原因分類，並填寫實際時間與說明。");
+    || !reason) {
+    throw new HttpsError("invalid-argument", "請確認漏打卡日期、原因分類及說明。");
+  }
+  if (!reasonOnly && !/^([01]\d|2[0-3]):[0-5]\d$/.test(requestedTime)) {
+    throw new HttpsError("invalid-argument", "請填寫實際打卡時間。");
   }
   const ref = db.doc(`attendanceExceptions/${caseId}`);
   const snap = await ref.get();
@@ -538,10 +542,17 @@ exports.submitExceptionReason = callable(async function submitExceptionReason(re
     }
     await transaction.get(guardRef);
     const rows = attendanceRows(await transaction.get(recordsQuery(employee.id, date)));
-    assertCorrectionInsertion(rows, date, requestedTime, missingType, now);
-    const openCheckIn = attendanceState(rows).openCheckIn;
-    if (missingType === "checkOut" && !validCheckoutCorrectionTime(rows, date, requestedTime)) {
-      throw new HttpsError("failed-precondition", "實際離開時間必須晚於最後一筆未簽退的簽到。");
+    let openCheckIn;
+    if (reasonOnly) {
+      const validation = validateReasonOnlyException(rows, { date, type: missingType, now });
+      if (!validation.valid) throw new HttpsError(validation.code, validation.message);
+      openCheckIn = validation.openCheckIn;
+    } else {
+      assertCorrectionInsertion(rows, date, requestedTime, missingType, now);
+      openCheckIn = attendanceState(rows).openCheckIn;
+      if (missingType === "checkOut" && !validCheckoutCorrectionTime(rows, date, requestedTime)) {
+        throw new HttpsError("failed-precondition", "實際離開時間必須晚於最後一筆未簽退的簽到。");
+      }
     }
     if (latest.exists && (latest.data().date !== date
       || (latest.data().missingType === "checkOut" ? "checkOut" : "checkIn") !== missingType)) {
@@ -599,7 +610,8 @@ exports.reviewException = callable(async function reviewException(request) {
   const settingsSnap = await db.doc("workSettings/default").get();
   const settings = settingsSnap.exists ? settingsSnap.data() : {};
   const shift = normalizedShift(employee, settings);
-  const approvedLeaves = decision === "approved" ? await approvedLeavesForDate(employee.id, date) : [];
+  const approvedLeaves = decision === "approved" && initial.reasonCategory !== "leave_pending"
+    ? await approvedLeavesForDate(employee.id, date) : [];
   const guardRef = db.doc(`punchGuards/${date}_${employee.id}`);
   const correctionRef = db.doc(`attendance/exception_${caseId}_${missingType}`);
   const correctionAuditRef = db.collection("auditEvents").doc();
@@ -611,16 +623,21 @@ exports.reviewException = callable(async function reviewException(request) {
     const currentSnap = await transaction.get(ref);
     if (!currentSnap.exists) throw new HttpsError("not-found", "找不到未打卡案件。");
     const current = currentSnap.data();
-    if (current.userId !== employee.id || current.date !== date
+    if (current.userId !== employee.id || current.date !== date || current.reasonCategory !== initial.reasonCategory
       || (current.missingType === "checkOut" ? "checkOut" : "checkIn") !== missingType) {
       throw new HttpsError("failed-precondition", "案件內容已變更，請重新載入。");
     }
     if (current.status !== "pending_manager_review" && !(current.status === "approved" && decision === "approved")) {
       throw new HttpsError("failed-precondition", "只有已送審案件可以審核；已核准案件僅能補回原補登紀錄。");
     }
+    const reasonOnly = current.reasonCategory === "leave_pending";
+    if (reasonOnly && current.status === "approved") {
+      result = { status: "approved", idempotent: true };
+      return;
+    }
     let recordId = "";
     let correctionTime = "";
-    if (decision === "approved") {
+    if (decision === "approved" && !reasonOnly) {
       correctionTime = suppliedTime || cleanText(current.requestedTime, 20);
       // Only an explicitly supplied or previously submitted actual time is usable.
       if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(correctionTime)) {
@@ -693,7 +710,7 @@ exports.reviewException = callable(async function reviewException(request) {
     transaction.update(ref, {
       status: decision,
       reviewNote: note,
-      ...(decision === "approved" ? { requestedTime: correctionTime, manualCorrectionRecordId: recordId } : {}),
+      ...(recordId ? { requestedTime: correctionTime, manualCorrectionRecordId: recordId } : {}),
       reviewedBy: reviewer.id,
       reviewedByName: reviewer.name || reviewer.email || "",
       reviewedAt: FieldValue.serverTimestamp(),
@@ -706,7 +723,7 @@ exports.reviewException = callable(async function reviewException(request) {
     result = { status: decision, ...(recordId ? { recordId } : {}) };
   });
   // This derived view is also rebuilt after an idempotent retry of a committed approval.
-  if (decision === "approved") await rebuildAttendanceDaily(employee, date, settings);
+  if (result.recordId) await rebuildAttendanceDaily(employee, date, settings);
   return result;
 });
 

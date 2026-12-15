@@ -24,7 +24,7 @@ import {
   bootstrap
 } from "./app.js";
 import { callSecureFunction } from "./app.js";
-import { renderSecurityAdmin } from "./security-admin.js?v=20260724-5";
+import { renderSecurityAdmin } from "./security-admin.js?v=20261215-3";
 import { correctionDisplayTime } from "./attendance-correction.js";
 import { findSpecialClosure, findTyphoonDay } from "./work-schedule.js";
 import { calculateDailyOvertimeHours } from "./overtime-hours.js";
