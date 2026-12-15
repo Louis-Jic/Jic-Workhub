@@ -37,7 +37,7 @@ function fakeFirestore(initial) {
     },
     async runTransaction(handler) {
       return handler({
-        get: async (ref) => snapshot(ref.path),
+        get: async (ref) => ref.path ? snapshot(ref.path) : ref.get(),
         delete: (ref) => documents.delete(ref.path),
         create: (ref, data) => {
           if (documents.has(ref.path)) throw new Error("already exists");

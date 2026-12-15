@@ -30,6 +30,7 @@ import { findSpecialClosure } from "./work-schedule.js";
 import { calculateDailyOvertimeHours } from "./overtime-hours.js";
 import { analyzeAttendanceSequence } from "./attendance-sequence.js";
 import { requestManualAttendanceCorrection, validManualAttendanceInput } from "./manual-attendance-dialog.js";
+import { createTaiwanHolidayImportDialog } from "./taiwan-holiday-import-dialog.js";
 
 const mode = document.body.dataset.adminMode;
 const titleMap = {
@@ -2668,13 +2669,20 @@ async function renderSettings() {
       </div>
       <div id="annualCalendarMigrationNotice" class="alert alert-info py-2" hidden>已帶入舊版設定中的這個年度資料；儲存後會改用年度管理。</div>
       <div class="row g-3">
-        <div class="col-lg-7"><h3 class="h6">休假日與補班日</h3><div id="annualDayList"></div></div>
+        <div class="col-lg-7">
+          <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-2">
+            <h3 class="h6 mb-0">休假日與補班日</h3>
+            <button class="btn btn-outline-primary btn-sm" id="annualHolidayImport" type="button">匯入台灣國定假日</button>
+          </div>
+          <div id="annualDayList"></div>
+        </div>
         <div class="col-lg-5"><h3 class="h6">特殊提早下班日</h3><div id="annualClosureList"></div></div>
       </div>
       <div class="d-flex align-items-center gap-3 mt-3">
         <button class="btn btn-primary" id="annualCalendarSave" type="button">儲存 <span data-annual-calendar-save-year>${currentYear}</span> 年行事曆</button>
         <span class="small muted" id="annualCalendarCount"></span>
       </div>
+      <dialog id="annualHolidayImportDialog" class="border-0 rounded-3 p-0 shadow" style="width: min(42rem, calc(100% - 2rem)); max-height: calc(100dvh - 2rem);"></dialog>
     </section>
     <section class="panel p-3" aria-labelledby="companyEventSectionTitle">
       <div class="d-flex justify-content-between align-items-start gap-3 flex-wrap mb-3">
@@ -2811,7 +2819,54 @@ function setupAnnualCalendarAdmin(initialCalendar, initialYear) {
   let year = initialYear;
   let days = Array.isArray(initialCalendar?.days) ? [...initialCalendar.days] : [];
   let closures = Array.isArray(initialCalendar?.specialClosures) ? [...initialCalendar.specialClosures] : [];
+  let calendarRevision = initialCalendar?.revision;
   let savingCalendar = false;
+  let pendingYearLoad = null;
+  const yearInput = qs("#annualCalendarYear");
+  const importButton = qs("#annualHolidayImport");
+
+  function updateImportButton() {
+    importButton.disabled = savingCalendar || pendingYearLoad !== null;
+  }
+
+  function showCalendar(result) {
+    days = Array.isArray(result?.days) ? [...result.days] : [];
+    closures = Array.isArray(result?.specialClosures) ? [...result.specialClosures] : [];
+    calendarRevision = result?.revision;
+    qs("#annualCalendarMigrationNotice").hidden = result?.migrated !== true;
+    render();
+  }
+
+  const openHolidayImport = createTaiwanHolidayImportDialog({
+    dialog: qs("#annualHolidayImportDialog"),
+    loadPreview: (selectedYear) => callSecureFunction("previewTaiwanHolidayImport", { year: selectedYear }),
+    saveImport: async (preview) => {
+      if (savingCalendar || pendingYearLoad || preview.year !== year || yearInput.value !== year) {
+        throw new Error("年度或儲存狀態已變更，請關閉視窗後重新預覽。");
+      }
+      savingCalendar = true;
+      updateImportButton();
+      try {
+        return await callSecureFunction("saveTaiwanHolidayImport", {
+          year: preview.year,
+          revision: preview.revision,
+          additions: preview.additions
+        });
+      } finally {
+        savingCalendar = false;
+        updateImportButton();
+      }
+    },
+    onSaved: (result) => {
+      showCalendar(result);
+      showToast(`已新增 ${result.addedCount} 個國定／補假日期`, "success");
+    }
+  });
+
+  importButton.addEventListener("click", () => {
+    if (yearInput.value !== year || importButton.disabled) return;
+    void openHolidayImport(year);
+  });
 
   function belongsToSelectedYear(date) {
     return /^\d{4}-\d{2}-\d{2}$/.test(date) && date.startsWith(`${year}-`);
@@ -2831,39 +2886,61 @@ function setupAnnualCalendarAdmin(initialCalendar, initialYear) {
   }
 
   async function loadYear(nextYear) {
+    if (savingCalendar) {
+      yearInput.value = year;
+      return;
+    }
     const normalizedYear = String(nextYear);
     if (!/^\d{4}$/.test(normalizedYear) || Number(normalizedYear) < 2000 || Number(normalizedYear) > 2100) {
       showToast("年度必須介於 2000 到 2100 年", "warning");
       qs("#annualCalendarYear").value = year;
       return;
     }
-    const result = await callSecureFunction("getAnnualCalendar", { year: normalizedYear });
-    year = normalizedYear;
-    days = Array.isArray(result?.days) ? [...result.days] : [];
-    closures = Array.isArray(result?.specialClosures) ? [...result.specialClosures] : [];
-    qs("#annualCalendarYear").value = year;
-    qs("#annualCalendarMigrationNotice").hidden = result?.migrated !== true;
-    qs("#annualDayDate").value = `${year}-01-01`;
-    qs("#annualClosureDate").value = `${year}-01-01`;
-    render();
+    const request = callSecureFunction("getAnnualCalendar", { year: normalizedYear });
+    pendingYearLoad = request;
+    updateImportButton();
+    try {
+      const result = await request;
+      if (pendingYearLoad !== request) return;
+      year = normalizedYear;
+      yearInput.value = year;
+      qs("#annualDayDate").value = `${year}-01-01`;
+      qs("#annualClosureDate").value = `${year}-01-01`;
+      showCalendar(result);
+    } catch (error) {
+      if (pendingYearLoad !== request) return;
+      yearInput.value = year;
+      throw error;
+    } finally {
+      if (pendingYearLoad === request) {
+        pendingYearLoad = null;
+        updateImportButton();
+      }
+    }
   }
 
   async function persistCalendar(successMessage) {
     if (savingCalendar) return;
     savingCalendar = true;
+    updateImportButton();
     const controls = [qs("#annualDayAdd"), qs("#annualClosureAdd"), qs("#annualCalendarSave")];
     controls.forEach((control) => { control.disabled = true; });
     try {
-      await callSecureFunction("saveAnnualCalendar", { year, days, specialClosures: closures });
-      qs("#annualCalendarMigrationNotice").hidden = true;
+      const result = await callSecureFunction("saveAnnualCalendar", {
+        year, days, specialClosures: closures,
+        ...(calendarRevision ? { revision: calendarRevision } : {})
+      });
+      showCalendar(result);
       showToast(successMessage, "success");
     } finally {
       savingCalendar = false;
+      updateImportButton();
       controls.forEach((control) => { control.disabled = false; });
     }
   }
 
   qs("#annualDayAdd").addEventListener("click", async () => {
+    if (savingCalendar || pendingYearLoad) return;
     const item = {
       date: qs("#annualDayDate").value,
       name: qs("#annualDayName").value.trim(),
@@ -2887,6 +2964,7 @@ function setupAnnualCalendarAdmin(initialCalendar, initialYear) {
     }
   });
   qs("#annualClosureAdd").addEventListener("click", async () => {
+    if (savingCalendar || pendingYearLoad) return;
     const item = {
       date: qs("#annualClosureDate").value,
       time: qs("#annualClosureTime").value,
@@ -2910,6 +2988,7 @@ function setupAnnualCalendarAdmin(initialCalendar, initialYear) {
     }
   });
   qs("#annualDayList").addEventListener("click", async (event) => {
+    if (savingCalendar || pendingYearLoad) return;
     const editButton = event.target.closest("[data-annual-day-edit]");
     if (editButton) {
       const item = days.find((day) => day.date === editButton.dataset.annualDayEdit);
@@ -2934,6 +3013,7 @@ function setupAnnualCalendarAdmin(initialCalendar, initialYear) {
     }
   });
   qs("#annualClosureList").addEventListener("click", async (event) => {
+    if (savingCalendar || pendingYearLoad) return;
     const button = event.target.closest("[data-annual-closure-remove]");
     if (!button) return;
     const previousClosures = closures;
@@ -2957,6 +3037,7 @@ function setupAnnualCalendarAdmin(initialCalendar, initialYear) {
     try { await loadYear(Number(year) + 1); } catch (error) { showToast(`年度行事曆載入失敗：${error.message}`, "danger"); }
   });
   qs("#annualCalendarSave").addEventListener("click", async () => {
+    if (savingCalendar || pendingYearLoad) return;
     try {
       await persistCalendar(`${year} 年行事曆已儲存`);
     } catch (error) {

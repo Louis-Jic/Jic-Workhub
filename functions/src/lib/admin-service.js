@@ -4,6 +4,7 @@ const { getAuth } = require("firebase-admin/auth");
 const { FieldValue } = require("firebase-admin/firestore");
 const { HttpsError } = require("firebase-functions/v2/https");
 const { calculateHoursExcludingLunch } = require("../core");
+const { calendarSnapshotState, officialImportPreview, appendHolidayProjection, projectManagedCalendars } = require("./taiwan-holiday-import");
 
 const ROLES = new Set(["employee", "manager", "admin"]);
 const WORK_MODES = new Set(["office", "field"]);
@@ -79,7 +80,8 @@ function createAdminHandlers({
   requireAdmin,
   requireReviewer,
   rebuildAttendanceDaily,
-  rebuildPunchGuard
+  rebuildPunchGuard,
+  loadTaiwanHolidays = (year) => require("./taiwan-holiday-source").loadTaiwanHolidays(year)
 }) {
   async function relatedUserName(userId) {
     if (!userId) return "";
@@ -623,7 +625,7 @@ function createAdminHandlers({
   }
 
   function calendarYear(value) {
-    const year = cleanText(value, 4);
+    const year = cleanText(value, 32);
     if (!/^\d{4}$/.test(year) || Number(year) < 2000 || Number(year) > 2100) {
       throw new HttpsError("invalid-argument", "年度必須介於 2000 到 2100 年。");
     }
@@ -649,34 +651,77 @@ function createAdminHandlers({
     return { date, time, reason: cleanText(item?.reason, 200) };
   }
 
+  async function readCalendar(transaction, year, includeManagedYears = false) {
+    const yearRef = db.doc(`calendarYears/${year}`);
+    const settingsRef = db.doc("workSettings/default");
+    const [yearSnap, settingsSnap] = await Promise.all([transaction.get(yearRef), transaction.get(settingsRef)]);
+    const managedSnap = includeManagedYears ? await transaction.get(db.collection("calendarYears")) : null;
+    return {
+      yearRef, settingsRef, yearSnap, settingsSnap,
+      calendar: calendarSnapshotState(year, yearSnap, settingsSnap),
+      managedCalendars: managedSnap ? managedSnap.docs.map((item) => ({ ...item.data(), year: item.id })) : null
+    };
+  }
+
+  async function currentCalendar(year) {
+    return db.runTransaction(async (transaction) => (await readCalendar(transaction, year)).calendar, { readOnly: true });
+  }
+
+  function assertCalendarRevision(value, expected) {
+    if (typeof value !== "string" || !/^[a-f0-9]{64}$/.test(value)) {
+      throw new HttpsError("invalid-argument", "缺少有效的行事曆版本，請重新載入或預覽。");
+    }
+    if (value !== expected) {
+      throw new HttpsError("failed-precondition", "行事曆或官方資料已變更，請重新預覽後再確認。");
+    }
+  }
+
+  function persistCalendar(transaction, snapshot, admin, days, specialClosures, auditRef, action, details = {}, importedAdditions = null) {
+    const { calendar, yearRef, yearSnap, settingsRef, settingsSnap } = snapshot;
+    const payload = {
+      year: calendar.year,
+      days,
+      specialClosures,
+      updatedBy: admin.id,
+      updatedAt: FieldValue.serverTimestamp()
+    };
+    if (yearSnap.exists) transaction.update(yearRef, payload);
+    else transaction.create(yearRef, payload);
+    const settings = settingsSnap.exists ? settingsSnap.data() : {};
+    const calendarProjection = importedAdditions
+      ? appendHolidayProjection(settings, importedAdditions)
+      : projectManagedCalendars(settings, [
+        ...snapshot.managedCalendars.filter((item) => item.year !== calendar.year),
+        { year: calendar.year, days, specialClosures }
+      ]);
+    const projection = {
+      ...calendarProjection,
+      calendarUpdatedAt: FieldValue.serverTimestamp()
+    };
+    if (settingsSnap.exists) transaction.update(settingsRef, projection);
+    else transaction.create(settingsRef, projection);
+    transaction.create(auditRef, {
+      action,
+      actorId: admin.id,
+      actorName: admin.name || admin.email || "",
+      department: admin.department || "",
+      targetUserId: "",
+      details: {
+        year: calendar.year,
+        before: yearSnap.exists ? yearSnap.data() : null,
+        migratedLegacy: !yearSnap.exists && calendar.migrated,
+        dayCount: days.length,
+        closureCount: specialClosures.length,
+        ...details
+      },
+      createdAt: FieldValue.serverTimestamp()
+    });
+  }
+
   async function getAnnualCalendar(request) {
     const admin = await profileFor(request.auth.uid);
     requireAdmin(admin);
-    const year = calendarYear(request.data?.year);
-    const yearSnap = await db.doc(`calendarYears/${year}`).get();
-    if (yearSnap.exists) {
-      const data = yearSnap.data();
-      return {
-        year,
-        days: Array.isArray(data.days) ? data.days : [],
-        specialClosures: Array.isArray(data.specialClosures) ? data.specialClosures : [],
-        migrated: false
-      };
-    }
-    const settingsSnap = await db.doc("workSettings/default").get();
-    const settings = settingsSnap.exists ? settingsSnap.data() : {};
-    const makeupDates = new Set(Array.isArray(settings.makeupWorkDates) ? settings.makeupWorkDates : []);
-    const days = (Array.isArray(settings.holidayDates) ? settings.holidayDates : [])
-      .filter((date) => String(date).startsWith(`${year}-`))
-      .map((date) => ({ date, name: "休息日 / 國定假日", type: "holiday" }));
-    for (const date of makeupDates) {
-      if (String(date).startsWith(`${year}-`)) days.push({ date, name: "補班日", type: "makeup_workday" });
-    }
-    const specialClosures = (Array.isArray(settings.specialClosureDates) ? settings.specialClosureDates : [])
-      .filter((item) => String(item?.date || "").startsWith(`${year}-`))
-      .map((item) => ({ date: item.date, time: item.time || item.closeTime || "", reason: item.reason || "" }))
-      .filter((item) => TIME_PATTERN.test(item.time));
-    return { year, days, specialClosures, migrated: days.length > 0 || specialClosures.length > 0 };
+    return currentCalendar(calendarYear(request.data?.year));
   }
 
   async function saveAnnualCalendar(request) {
@@ -685,67 +730,98 @@ function createAdminHandlers({
     const input = request.data || {};
     const year = calendarYear(input.year);
     const dayMap = new Map((Array.isArray(input.days) ? input.days : [])
-      .slice(0, 400)
-      .map((item) => normalizeCalendarDay(item, year))
-      .map((item) => [item.date, item]));
+      .slice(0, 400).map((item) => normalizeCalendarDay(item, year)).map((item) => [item.date, item]));
     const closureMap = new Map((Array.isArray(input.specialClosures) ? input.specialClosures : [])
-      .slice(0, 100)
-      .map((item) => normalizeCalendarClosure(item, year))
-      .map((item) => [item.date, item]));
+      .slice(0, 100).map((item) => normalizeCalendarClosure(item, year)).map((item) => [item.date, item]));
     const days = [...dayMap.values()].sort((a, b) => a.date.localeCompare(b.date));
     const specialClosures = [...closureMap.values()].sort((a, b) => a.date.localeCompare(b.date));
-    const ref = db.doc(`calendarYears/${year}`);
-    const beforeSnap = await ref.get();
-    await ref.set({
-      year,
-      days,
-      specialClosures,
-      updatedBy: admin.id,
-      updatedAt: FieldValue.serverTimestamp()
+    const auditRef = db.collection("auditEvents").doc();
+    await db.runTransaction(async (transaction) => {
+      const snapshot = await readCalendar(transaction, year, true);
+      // The optional revision keeps existing callers compatible; the current UI always supplies it.
+      if (Object.hasOwn(input, "revision")) assertCalendarRevision(input.revision, snapshot.calendar.revision);
+      persistCalendar(transaction, snapshot, admin, days, specialClosures, auditRef, "annual_calendar.updated");
     });
-
-    const calendarSnap = await db.collection("calendarYears").get();
-    const managedYears = new Set(calendarSnap.docs.map((docSnap) => docSnap.id));
-    const allDays = calendarSnap.docs.flatMap((docSnap) => Array.isArray(docSnap.data().days) ? docSnap.data().days : []);
-    const allClosures = calendarSnap.docs.flatMap((docSnap) => Array.isArray(docSnap.data().specialClosures)
-      ? docSnap.data().specialClosures
-      : []);
-    const settingsRef = db.doc("workSettings/default");
-    const settingsSnap = await settingsRef.get();
-    const existingSettings = settingsSnap.exists ? settingsSnap.data() : {};
-    const unmanagedHolidayDates = (Array.isArray(existingSettings.holidayDates) ? existingSettings.holidayDates : [])
-      .filter((date) => isCalendarDate(date) && !managedYears.has(date.slice(0, 4)));
-    const unmanagedMakeupDates = (Array.isArray(existingSettings.makeupWorkDates) ? existingSettings.makeupWorkDates : [])
-      .filter((date) => isCalendarDate(date) && !managedYears.has(date.slice(0, 4)));
-    const unmanagedClosures = (Array.isArray(existingSettings.specialClosureDates) ? existingSettings.specialClosureDates : [])
-      .filter((item) => isCalendarDate(item?.date) && !managedYears.has(item.date.slice(0, 4)));
-    const holidayDates = [...new Set([...unmanagedHolidayDates, ...allDays
-      .filter((item) => item?.type === "holiday" || item?.type === "company_rest")
-      .map((item) => item.date)
-      .filter(isCalendarDate)])].sort();
-    const makeupWorkDates = [...new Set([...unmanagedMakeupDates, ...allDays
-      .filter((item) => item?.type === "makeup_workday")
-      .map((item) => item.date)
-      .filter(isCalendarDate)])].sort();
-    const specialClosureDates = [...unmanagedClosures, ...allClosures]
-      .filter((item) => isCalendarDate(item?.date) && TIME_PATTERN.test(item?.time || item?.closeTime || ""))
-      .map((item) => ({ date: item.date, closeTime: item.time || item.closeTime, reason: cleanText(item.reason, 200) }))
-      .sort((a, b) => a.date.localeCompare(b.date));
-    await settingsRef.set({
-      holidayDates,
-      makeupWorkDates,
-      specialClosureDates,
-      calendarUpdatedAt: FieldValue.serverTimestamp()
-    }, { merge: true });
-    await audit("annual_calendar.updated", admin, {
-      year,
-      before: beforeSnap.exists ? beforeSnap.data() : null,
-      dayCount: days.length,
-      closureCount: specialClosures.length
-    });
-    return { success: true, year, days, specialClosures };
+    return { success: true, ...await currentCalendar(year) };
   }
 
+  async function officialHolidays(year) {
+    let source;
+    try {
+      source = await loadTaiwanHolidays(Number(year));
+    } catch (error) {
+      if (error instanceof HttpsError) throw error;
+      if (error?.code === "year-unavailable") {
+        throw new HttpsError("failed-precondition", "官方尚未提供這個年度的假日資料。");
+      }
+      throw new HttpsError("unavailable", "無法取得官方假日資料，請稍後重新預覽。");
+    }
+    if (!source || typeof source.sourceUrl !== "string" || !Array.isArray(source.holidays)
+      || source.holidays.length > 366) {
+      throw new HttpsError("unavailable", "官方假日資料格式不正確，尚未儲存任何資料。");
+    }
+    const holidays = source.holidays.map((item) => {
+      if (typeof item?.date !== "string" || typeof item?.name !== "string" || !item.name.trim()
+        || item.type !== "holiday" || !isCalendarDate(item.date) || !item.date.startsWith(`${year}-`)
+        || item.name.length > 120) {
+        throw new HttpsError("unavailable", "官方假日日期或名稱不正確，尚未儲存任何資料。");
+      }
+      return { date: item.date, name: item.name.trim(), type: "holiday" };
+    }).sort((a, b) => a.date.localeCompare(b.date));
+    if (new Set(holidays.map((item) => item.date)).size !== holidays.length) {
+      throw new HttpsError("unavailable", "官方假日資料有重複日期，尚未儲存任何資料。");
+    }
+    return { sourceUrl: source.sourceUrl, holidays };
+  }
+
+  async function previewTaiwanHolidayImport(request) {
+    const admin = await profileFor(request.auth.uid);
+    requireAdmin(admin);
+    const year = calendarYear(request.data?.year);
+    const [snapshot, source] = await Promise.all([
+      db.runTransaction((transaction) => readCalendar(transaction, year), { readOnly: true }), officialHolidays(year)
+    ]);
+    return officialImportPreview(snapshot.calendar, source, snapshot.settingsSnap.exists ? snapshot.settingsSnap.data() : {});
+  }
+
+  async function saveTaiwanHolidayImport(request) {
+    const admin = await profileFor(request.auth.uid);
+    requireAdmin(admin);
+    const input = request.data || {};
+    const year = calendarYear(input.year);
+    if (!Array.isArray(input.additions) || input.additions.length > 366) {
+      throw new HttpsError("invalid-argument", "請提交預覽中選取的新增假日。");
+    }
+    const selected = input.additions.map((item) => {
+      if (typeof item?.date !== "string" || !isCalendarDate(item.date) || !item.date.startsWith(`${year}-`)
+        || typeof item?.name !== "string" || !item.name.trim() || item.name.length > 120 || item.type !== "holiday") {
+        throw new HttpsError("invalid-argument", "新增假日必須完整符合所選年度的官方預覽。");
+      }
+      return { date: item.date, name: item.name.trim(), type: "holiday" };
+    });
+    if (new Set(selected.map((item) => item.date)).size !== selected.length) {
+      throw new HttpsError("invalid-argument", "新增假日不可包含重複日期。");
+    }
+    const source = await officialHolidays(year);
+    const auditRef = db.collection("auditEvents").doc();
+    await db.runTransaction(async (transaction) => {
+      const snapshot = await readCalendar(transaction, year);
+      const preview = officialImportPreview(snapshot.calendar, source, snapshot.settingsSnap.exists ? snapshot.settingsSnap.data() : {});
+      assertCalendarRevision(input.revision, preview.revision);
+      const eligible = new Map(preview.additions.map((item) => [item.date, item]));
+      for (const item of selected) {
+        if (eligible.get(item.date)?.name !== item.name) {
+          throw new HttpsError("failed-precondition", "提交日期不是預覽中的無衝突新增假日，請重新預覽。");
+        }
+      }
+      if (!selected.length) return;
+      const days = [...snapshot.calendar.days, ...selected].sort((a, b) => a.date.localeCompare(b.date));
+      // Company closures, makeup days and existing names are retained exactly as previewed.
+      persistCalendar(transaction, snapshot, admin, days, snapshot.calendar.specialClosures, auditRef,
+        "annual_calendar.official_holidays_imported", { sourceUrl: source.sourceUrl, addedDates: selected.map((item) => item.date) }, selected);
+    });
+    return { ...await currentCalendar(year), addedCount: selected.length };
+  }
   async function saveCompanyEvent(request) {
     const admin = await profileFor(request.auth.uid);
     requireAdmin(admin);
@@ -845,6 +921,8 @@ function createAdminHandlers({
     saveWorkSettings,
     getAnnualCalendar,
     saveAnnualCalendar,
+    previewTaiwanHolidayImport,
+    saveTaiwanHolidayImport,
     saveCompanyEvent,
     deleteCompanyEvent,
     deleteAttendanceRecord
