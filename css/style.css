@@ -1196,29 +1196,14 @@ body {
 .is-today .calendar-date-number {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
-}
-
-.is-today .calendar-date-number::after {
-  content: "";
+  justify-content: center;
   flex: none;
-  width: 7px;
-  height: 7px;
+  width: 1.625em;
+  height: 1.625em;
   border-radius: 50%;
-  background: #2563eb;
-  box-shadow: 0 0 0 2px rgb(37 99 235 / 18%);
-}
-
-@media (prefers-reduced-motion: no-preference) {
-  .is-today .calendar-date-number::after {
-    animation: calendar-today-pulse 2s ease-in-out 2;
-  }
-}
-
-@keyframes calendar-today-pulse {
-  50% {
-    box-shadow: 0 0 0 5px rgb(37 99 235 / 12%);
-  }
+  background: #bfdbfe;
+  color: #1e3a8a;
+  line-height: 1;
 }
 
 .calendar-day-status {
