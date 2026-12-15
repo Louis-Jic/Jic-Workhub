@@ -1,4 +1,5 @@
 import { leaveTypeLabel } from "./app.js";
+import { formatPrintApplicationDate } from "./request-print-date.js";
 
 export const leavePrintStyles = `
   @page { size: A4 portrait; margin: 9mm 12mm; }
@@ -30,9 +31,9 @@ export const leavePrintStyles = `
 `;
 
 export function leavePrintFormHtml(row, options = {}) {
+  const { dateText, weekday } = formatPrintApplicationDate(row.createdAt);
   const start = toDate(row.startTime);
   const end = toDate(row.endTime);
-  const appliedAt = row.createdAt ? toDate(row.createdAt) : start;
   const standardHours = Math.max(1, Number(options.standardHours || 8));
   const totalHours = Number(row.hours || 0);
   const fullDays = Math.floor(totalHours / standardHours);
@@ -54,9 +55,9 @@ export function leavePrintFormHtml(row, options = {}) {
         </colgroup>
         <tr>
           <td class="label">中華民國</td>
-          <td colspan="5" class="center date-cell">${rocDate(appliedAt)}</td>
+          <td colspan="5" class="center date-cell">${dateText}</td>
           <td class="label">星期</td>
-          <td class="center">${weekdayLabel(appliedAt)}</td>
+          <td class="center">${weekday}</td>
         </tr>
         <tr>
           <td class="label">單位</td>
@@ -113,10 +114,6 @@ export function leavePrintDocumentHtml(row, options = {}) {
 </html>`;
 }
 
-function rocDate(date) {
-  return `${date.getFullYear() - 1911} 年 ${date.getMonth() + 1} 月 ${date.getDate()} 日`;
-}
-
 function periodLine(prefix, date) {
   return `<div class="period-line"><span class="period-prefix">${prefix}</span><span>民國</span><span>${date.getFullYear() - 1911}</span><span>年</span><span>${date.getMonth() + 1}</span><span>月</span><span>${date.getDate()}</span><span>日</span><span>${pad2(date.getHours())}</span><span>時</span><span>${pad2(date.getMinutes())}</span><span>分</span></div>`;
 }
@@ -124,10 +121,6 @@ function periodLine(prefix, date) {
 function toDate(value) {
   if (!value) return new Date(0);
   return value.toDate ? value.toDate() : new Date(value);
-}
-
-function weekdayLabel(date) {
-  return ["日", "一", "二", "三", "四", "五", "六"][date.getDay()] || "";
 }
 
 function pad2(value) {

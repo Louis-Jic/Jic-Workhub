@@ -1,3 +1,5 @@
+import { formatPrintApplicationDate } from "./request-print-date.js";
+
 export const overtimePrintStyles = `
   @page { size: A4 portrait; margin: 9mm 12mm; }
   * { box-sizing: border-box; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
@@ -29,6 +31,7 @@ export const overtimePrintStyles = `
 `;
 
 export function overtimePrintFormHtml(row, options = {}) {
+  const { dateText, weekday } = formatPrintApplicationDate(row.createdAt);
   const start = toDate(row.startTime);
   const end = toDate(row.endTime);
   const totalMinutes = Math.round(storedOvertimeHours(row.hours) * 60);
@@ -56,9 +59,9 @@ export function overtimePrintFormHtml(row, options = {}) {
         </colgroup>
         <tr>
           <td class="label">中華民國</td>
-          <td colspan="5" class="center date-cell">${start.getFullYear() - 1911} 年 ${start.getMonth() + 1} 月 ${start.getDate()} 日</td>
+          <td colspan="5" class="center date-cell">${dateText}</td>
           <td class="label">星期</td>
-          <td class="center">${weekdayLabel(start)}</td>
+          <td class="center">${weekday}</td>
         </tr>
         <tr>
           <td class="label">單位</td>
@@ -125,10 +128,6 @@ export function overtimePrintDocumentHtml(row, options = {}) {
 function toDate(value) {
   if (!value) return new Date("");
   return value.toDate ? value.toDate() : new Date(value);
-}
-
-function weekdayLabel(date) {
-  return ["日", "一", "二", "三", "四", "五", "六"][date.getDay()] || "";
 }
 
 function rocPeriodLine(prefix, date) {

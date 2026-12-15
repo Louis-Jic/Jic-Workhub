@@ -7,6 +7,14 @@ import {
   overtimePrintStyles
 } from "../js/overtime-print-template.js";
 
+// Keep the real leave template and date formatter without initializing Firebase.
+const leaveTemplate = readFileSync(new URL("../js/leave-print-template.js", import.meta.url), "utf8")
+  .replace(/^import \{ leaveTypeLabel \} from "\.\/app\.js";$/m, "const leaveTypeLabel = (type) => type;")
+  .replace('"./request-print-date.js"', JSON.stringify(new URL("../js/request-print-date.js", import.meta.url).href));
+const { leavePrintFormHtml, leavePrintDocumentHtml } = await import(
+  `data:text/javascript,${encodeURIComponent(leaveTemplate)}`
+);
+
 const approvedRequest = {
   id: "overtime-1",
   userName: "王小明",
@@ -20,6 +28,34 @@ const approvedRequest = {
   approvedByName: "主管",
   status: "approved"
 };
+
+for (const { label, form, document } of [
+  { label: "加班單", form: overtimePrintFormHtml, document: overtimePrintDocumentHtml },
+  { label: "請假單", form: leavePrintFormHtml, document: leavePrintDocumentHtml }
+]) {
+  test(`${label}的管理端與員工端表頭以台灣時間顯示送出日期及星期`, () => {
+    const request = {
+      ...approvedRequest,
+      createdAt: { toDate: () => new Date("2026-10-12T16:30:00Z") },
+      startTime: new Date(2026, 9, 17, 9),
+      endTime: new Date(2026, 9, 18, 18, 30)
+    };
+
+    for (const render of [form, document]) {
+      const html = render(request);
+      assert.match(html, /date-cell">115 年 10 月 13 日<\/td>\s*<td class="label">星期<\/td>\s*<td class="center">二<\/td>/);
+      assert.match(html, />自<\/span><span>民國<\/span><span>115<\/span><span>年<\/span><span>10<\/span><span>月<\/span><span>17<\/span><span>日<\/span><span>09<\/span><span>時<\/span><span>00<\/span>/);
+      assert.match(html, />至<\/span><span>民國<\/span><span>115<\/span><span>年<\/span><span>10<\/span><span>月<\/span><span>18<\/span><span>日<\/span><span>18<\/span><span>時<\/span><span>30<\/span>/);
+    }
+  });
+
+  test(`${label}的申請時間缺少或無效時顯示未記錄`, () => {
+    for (const createdAt of [undefined, null, "無效日期"]) {
+      const html = form({ ...approvedRequest, createdAt });
+      assert.match(html, /date-cell">未記錄<\/td>\s*<td class="label">星期<\/td>\s*<td class="center">—<\/td>/);
+    }
+  });
+}
 
 test("加班單共用 A4 半頁版型保留原核准欄位與時數", () => {
   const html = overtimePrintFormHtml(approvedRequest);
