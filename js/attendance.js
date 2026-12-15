@@ -25,6 +25,7 @@ import { submitPunch } from "./services/attendance-service.js";
 import { findSpecialClosure, findTyphoonDay } from "./work-schedule.js";
 import { exceptionRequiresActualTime, explicitCorrectionTime } from "./attendance-exception-time.js";
 import { analyzeAttendanceSequence } from "./attendance-sequence.js";
+import { isBeforeStartDate } from "./employment.js";
 
 mountPageShell("出勤打卡", "GPS 簽到簽退與每日工時判定");
 const profile = await requireAuth();
@@ -121,7 +122,7 @@ qs("#pageContent").innerHTML = `
         <div class="attendance-exception-tabs" role="tablist" aria-label="未打卡案件分類">
           <button type="button" class="is-active" data-exception-tab="action" role="tab">待處理 <span>0</span></button>
           <button type="button" data-exception-tab="review" role="tab">審核中 <span>0</span></button>
-          <button type="button" data-exception-tab="completed" role="tab">已完成 <span>0</span></button>
+          <button type="button" data-exception-tab="completed" role="tab">歷史紀錄 <span>0</span></button>
         </div>
         <div id="exceptionList"><div class="muted">載入中...</div></div>
       </div>
@@ -575,18 +576,19 @@ function exceptionCategoryOptions(selectedValue) {
 
 function employeeExceptionCard(row, index, editable) {
   const status = exceptionStatusLabels[row.status] || row.status;
-  const statusClass = row.status === "overdue"
+  const statusClass = row.beforeEmployment ? "" : row.status === "overdue"
     ? "is-overdue"
     : row.status === "approved" ? "is-approved" : row.status === "rejected" ? "is-rejected" : "";
   const missingType = row.missingType === "checkOut" ? "checkOut" : "checkIn";
+  const missingTitle = missingType === "checkOut" ? "下班未簽退" : "上班未簽到";
   const scheduledTime = missingType === "checkOut" ? row.workEnd || "18:00" : row.workStart || "09:00";
   const requiresTime = exceptionRequiresActualTime(row.reasonCategory);
   return `<details class="attendance-exception-case ${statusClass}" data-case-date="${escapeHtml(row.date)}" data-missing-type="${missingType}"${editable && index === 0 ? " open" : ""}>
     <summary class="attendance-exception-summary">
       <time datetime="${escapeHtml(row.date)}">${formatExceptionDate(row.date)}</time>
       <span class="attendance-exception-title">
-        <strong>${missingType === "checkOut" ? "下班未簽退" : "上班未簽到"}</strong>
-        <small>${escapeHtml(row.shiftName || "當日班別")} · ${missingType === "checkOut" ? "應退" : "應到"} ${escapeHtml(scheduledTime)}</small>
+        <strong>${row.beforeEmployment ? "到職前紀錄" : missingTitle}</strong>
+        <small>${row.beforeEmployment ? missingTitle : `${escapeHtml(row.shiftName || "當日班別")} · ${missingType === "checkOut" ? "應退" : "應到"} ${escapeHtml(scheduledTime)}`}</small>
       </span>
       <span class="attendance-exception-status">${escapeHtml(status)}</span>
       <span class="attendance-exception-toggle" aria-hidden="true">展開</span>
@@ -645,21 +647,26 @@ async function renderExceptions() {
     getDocs(query(collection(db, "attendanceExceptions"), where("userId", "==", profile.id))),
     callSecureFunction("getMissingAttendanceCandidates", {})
   ]);
-  const rows = snap.docs.map((item) => ({ id: item.id, ...item.data() }))
+  const rows = snap.docs.map((item) => {
+    const row = item.data();
+    return { id: item.id, ...row, beforeEmployment: isBeforeStartDate(row.date, profile.startDate) };
+  })
     .sort((a, b) => String(b.date).localeCompare(String(a.date)));
-  const candidateRows = (candidateResult.candidates || []).map((item) => ({ ...item, status: "pending_employee_reason" }));
+  const candidateRows = (candidateResult.candidates || [])
+    .filter((item) => !isBeforeStartDate(item.date, profile.startDate))
+    .map((item) => ({ ...item, status: "pending_employee_reason" }));
   latestCandidateKeys = candidateRows.map((item) => `${item.date}:${item.missingType}`);
   const openRows = [
-    ...rows.filter((row) => row.status === "needs_more_info"),
+    ...rows.filter((row) => !row.beforeEmployment && row.status === "needs_more_info"),
     ...candidateRows
   ].sort((a, b) => String(b.date).localeCompare(String(a.date)));
-  const reviewRows = rows.filter((row) => row.status === "pending_manager_review");
-  const completedRows = rows.filter((row) => ["approved", "rejected"].includes(row.status));
+  const reviewRows = rows.filter((row) => !row.beforeEmployment && row.status === "pending_manager_review");
+  const completedRows = rows.filter((row) => row.beforeEmployment || ["approved", "rejected"].includes(row.status));
   qs("#exceptionCount").textContent = `${openRows.length} 筆待處理`;
   const groups = [
     ["action", openRows, "目前沒有需要你處理的案件"],
     ["review", reviewRows, "目前沒有審核中的案件"],
-    ["completed", completedRows, "目前沒有已完成的案件"]
+    ["completed", completedRows, "目前沒有歷史紀錄"]
   ];
   const defaultTab = openRows.length ? "action" : reviewRows.length ? "review" : "completed";
   document.querySelectorAll("[data-exception-tab]").forEach((button) => {

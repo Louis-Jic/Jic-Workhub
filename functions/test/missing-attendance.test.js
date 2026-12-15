@@ -5,6 +5,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const { attendanceState, recentDates, selectMissingAttendanceCandidates, validateCorrectionInsertion, validateReasonOnlyException, validCheckoutCorrectionTime } = require("../src/lib/missing-attendance");
+const { isCalendarDate, isBeforeStartDate } = require("../src/lib/employment");
 const { calculateWorkHours } = require("../src/core");
 
 const employee = { id: "u1" };
@@ -39,6 +40,35 @@ test("到期後顯示缺卡候選；排除指定休假日", () => {
     attendance: [], leaves: [], leaveCoversShift
   });
   assert.deepEqual(candidates, [{ date: "2026-10-14", missingType: "checkIn", shiftName: "日班", workStart: "09:00", workEnd: "18:00" }]);
+});
+
+test("到職日期使用有效的曆日，空值與舊資料不會排除日期", () => {
+  for (const value of ["2024-02-29", "2026-12-15"]) assert.equal(isCalendarDate(value), true);
+  for (const value of [undefined, null, "", "2026-02-29", "2026-4-08", "2026-04-31", "0000-12-15", "2026-12-15T00:00:00Z"]) {
+    assert.equal(isCalendarDate(value), false);
+    assert.equal(isBeforeStartDate("2026-12-14", value), false);
+  }
+  assert.equal(isBeforeStartDate("2026-12-14", "2026-12-15"), true);
+  assert.equal(isBeforeStartDate("2026-12-15", "2026-12-15"), false);
+  assert.equal(isBeforeStartDate("2026-12-16", "2026-12-15"), false);
+});
+
+test("月中到職前不建立缺卡候選，到職日與往後照常判定", () => {
+  const dates = ["2026-12-16", "2026-12-15", "2026-12-14", "2026-12-11"];
+  const checkInBeforeStart = punch("2026-12-14", "checkIn", "09:00");
+  const attendance = [checkInBeforeStart];
+  const input = { dates, now: new Date("2026-12-16T19:00:00+08:00"), settings, shift, attendance, leaves: [], leaveCoversShift };
+  const candidatesForStartDate = (startDate) => selectMissingAttendanceCandidates({
+    ...input, employee: { ...employee, startDate }
+  }).map(({ date, missingType }) => [date, missingType]);
+  assert.deepEqual(candidatesForStartDate("2026-12-15"), [
+    ["2026-12-16", "checkIn"], ["2026-12-15", "checkIn"]
+  ]);
+  assert.deepEqual(candidatesForStartDate("2026-12-17"), []);
+  assert.deepEqual(candidatesForStartDate(undefined), [
+    ["2026-12-16", "checkIn"], ["2026-12-15", "checkIn"], ["2026-12-14", "checkOut"], ["2026-12-11", "checkIn"]
+  ]);
+  assert.deepEqual(attendance, [checkInBeforeStart]);
 });
 
 test("颱風假不列未簽到，且已有簽到仍能補登實際簽退", () => {

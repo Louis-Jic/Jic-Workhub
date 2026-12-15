@@ -1,6 +1,7 @@
 "use strict";
 
 const { effectiveWorkEnd, findTyphoonDay, isRestDay, taipeiDateTime, todayKeyTaipei } = require("../core");
+const { isBeforeStartDate } = require("./employment");
 
 function recentDates(now, days = 31) {
   const today = todayKeyTaipei(now);
@@ -77,6 +78,7 @@ function validateReasonOnlyException(rows, { date, type, now = new Date() }) {
 
 function selectMissingAttendanceCandidates({ dates, now, employee, settings, shift, attendance, leaves, leaveCoversShift }) {
   return dates.flatMap((date) => {
+    if (isBeforeStartDate(date, employee.startDate)) return [];
     const regionalTyphoonDay = findTyphoonDay(date, settings.typhoonDays, employee.workRegion);
     if (!regionalTyphoonDay && isRestDay(date, settings)) return [];
     const dayRows = attendance.filter((row) => row.date === date);

@@ -5,6 +5,7 @@ const { getFirestore, FieldValue, Timestamp } = require("firebase-admin/firestor
 const { HttpsError } = require("firebase-functions/v2/https");
 const { createSecurityRuntime } = require("./lib/security-runtime");
 const { createAdminHandlers } = require("./lib/admin-service");
+const { isBeforeStartDate, isCalendarDate } = require("./lib/employment");
 const { normalizeWorkRegion } = require("./lib/work-regions");
 const { attendanceState, recentDates, selectMissingAttendanceCandidates, validateCorrectionInsertion, validateReasonOnlyException, validCheckoutCorrectionTime } = require("./lib/missing-attendance");
 const {
@@ -509,9 +510,12 @@ exports.submitExceptionReason = callable(async function submitExceptionReason(re
   const reason = cleanText(request.data?.reason, 1000);
   const reasonOnly = category === "leave_pending";
   const requestedTime = reasonOnly ? "" : cleanText(request.data?.requestedTime, 20);
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !["forgot", "device_failure", "fieldwork", "leave_pending", "other"].includes(category)
+  if (!isCalendarDate(date) || !["forgot", "device_failure", "fieldwork", "leave_pending", "other"].includes(category)
     || !reason) {
     throw new HttpsError("invalid-argument", "請確認漏打卡日期、原因分類及說明。");
+  }
+  if (isBeforeStartDate(date, employee.startDate)) {
+    throw new HttpsError("failed-precondition", "到職日前不用申請未打卡原因。");
   }
   if (!reasonOnly && !/^([01]\d|2[0-3]):[0-5]\d$/.test(requestedTime)) {
     throw new HttpsError("invalid-argument", "請填寫實際打卡時間。");
@@ -535,6 +539,14 @@ exports.submitExceptionReason = callable(async function submitExceptionReason(re
   const guardRef = db.doc(`punchGuards/${date}_${employee.id}`);
   const auditRef = db.collection("auditEvents").doc();
   await db.runTransaction(async (transaction) => {
+    const employeeSnap = await transaction.get(db.doc(`users/${employee.id}`));
+    const currentEmployee = employeeSnap.data();
+    if (!currentEmployee || currentEmployee.isActive === false || currentEmployee.attendanceRequired === false) {
+      throw new HttpsError("failed-precondition", "此帳號目前不適用未打卡申請。");
+    }
+    if (isBeforeStartDate(date, currentEmployee.startDate)) {
+      throw new HttpsError("failed-precondition", "到職日前不用申請未打卡原因。");
+    }
     const latest = await transaction.get(ref);
     if (latest.exists && (latest.data().userId !== employee.id
       || !["pending_employee_reason", "overdue", "needs_more_info"].includes(latest.data().status))) {

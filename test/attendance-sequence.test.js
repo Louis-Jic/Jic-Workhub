@@ -6,6 +6,7 @@ import { analyzeAttendanceSequence } from "../js/attendance-sequence.js";
 import { validManualAttendanceInput } from "../js/manual-attendance-dialog.js";
 import { findTyphoonDay } from "../js/work-schedule.js";
 import { normalizeWorkRegion } from "../js/work-regions.js";
+import { isBeforeStartDate, normalizeStartDate } from "../js/employment.js";
 
 const date = "2026-11-19";
 const at = (time, day = date) => new Date(`${day}T${time}:00+08:00`);
@@ -46,6 +47,7 @@ const report = vm.runInNewContext(
     findSpecialClosure: () => null,
     findTyphoonDay,
     normalizeWorkRegion,
+    isBeforeStartDate,
     todayKey: () => date,
     leaveTypeLabel: (type) => type,
     adminProfile: { role: "admin" },
@@ -69,6 +71,35 @@ const report = vm.runInNewContext(
 function summary(rows = openRows, leaves = [leave]) {
   return report.buildAttendanceSummaryRows(rows, user, settings, leaves)[0];
 }
+
+test("月中到職從到職當天計算，原始的到職前打卡不認列也不匯出成出勤", () => {
+  const period = { year: 2026, month: 11 };
+  const recruit = { ...user, startDate: "2026-11-18" };
+  const priorRows = [punch("checkIn", "08:37", "2026-11-17"), punch("checkOut", "17:42", "2026-11-17")];
+  const rows = report.buildAttendanceSummaryRows(priorRows, recruit, settings, [], period);
+  assert.deepEqual(Array.from(rows, (item) => item.date), ["2026-11-19", "2026-11-18"]);
+  assert.equal(report.buildMonthlyAttendanceStats(rows).expectedHours, 16);
+  assert.equal(report.buildMonthlyAttendanceStats(rows).workHours, 0);
+  assert.equal(priorRows.length, 2);
+  report.downloadAttendanceCsv(rows, recruit, period);
+  assert.doesNotMatch(downloadedCsv, /2026-11-17|08:37/);
+  const printed = report.buildAttendancePrintRows(recruit, rows, priorRows, [], settings, period);
+  assert.equal(printed[16].note, "到職前");
+  assert.equal(printed[16].morningIn1, undefined);
+  assert.match(report.companyAttendanceWorkbookXml([{ user: recruit, summaryRows: rows, printRows: printed }], settings, period), /到職前/);
+  assert.ok(report.buildAttendanceSummaryRows(priorRows, user, settings, [], period).some((item) => item.date === "2026-11-17"));
+});
+
+test("今日未打卡名單包含今天到職的人員，排除未來才到職的人員", () => {
+  const firstDay = { ...user, id: "first-day", startDate: date };
+  const future = { ...user, id: "future", startDate: "2026-11-20" };
+  const lateDate = { ...user, id: "malformed", startDate: "2026-02-31" };
+  const result = report.buildTodayMissingClockInUsers([firstDay, future, lateDate], [], settings, date);
+  assert.deepEqual(Array.from(result.missingUsers, (employee) => employee.id), [firstDay.id, lateDate.id]);
+  assert.equal(normalizeStartDate("2028-02-29"), "2028-02-29");
+  assert.equal(normalizeStartDate("2027-02-29"), "");
+  assert.equal(normalizeStartDate("2026-11-18T00:00:00Z"), "");
+});
 
 test("出勤月報與匯出保留颱風日的實際打卡，應出勤與核准請假認列皆為零", () => {
   const regionUser = { ...user, workRegion: "north" };

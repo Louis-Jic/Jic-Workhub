@@ -4,6 +4,7 @@ const { getAuth } = require("firebase-admin/auth");
 const { FieldValue, Timestamp } = require("firebase-admin/firestore");
 const { HttpsError } = require("firebase-functions/v2/https");
 const { calculateHoursExcludingLunch, todayKeyTaipei } = require("../core");
+const { isCalendarDate: isEmploymentDate } = require("./employment");
 const { calendarSnapshotState, officialImportPreview, appendHolidayProjection, projectManagedCalendars } = require("./taiwan-holiday-import");
 const { WORK_REGION_LABELS, normalizeWorkRegion } = require("./work-regions");
 const { payableLeaveHours, typhoonLeaveDateHours } = require("./typhoon-leave");
@@ -57,13 +58,23 @@ function timeMinutes(value) {
   return hour * 60 + minute;
 }
 
-function employeeRegionFields(data) {
+function optionalEmployeeFields(data) {
+  const fields = {};
   const region = data?.workRegion;
-  if (region === undefined) return {};
-  if (region !== "" && !normalizeWorkRegion(region)) {
-    throw new HttpsError("invalid-argument", "地區必須為北部、中部、南部或未設定。");
+  if (region !== undefined) {
+    if (region !== "" && !normalizeWorkRegion(region)) {
+      throw new HttpsError("invalid-argument", "地區必須為北部、中部、南部或未設定。");
+    }
+    fields.workRegion = region;
   }
-  return { workRegion: region };
+  const startDate = data?.startDate;
+  if (startDate !== undefined) {
+    if (startDate !== "" && !isEmploymentDate(startDate)) {
+      throw new HttpsError("invalid-argument", "請輸入有效的到職日期。");
+    }
+    fields.startDate = startDate;
+  }
+  return fields;
 }
 
 function publicUserState(user) {
@@ -77,6 +88,7 @@ function publicUserState(user) {
     defaultShiftId: user.defaultShiftId || "",
     workMode: WORK_MODES.has(user.workMode) ? user.workMode : "office",
     workRegion: normalizeWorkRegion(user.workRegion),
+    startDate: isEmploymentDate(user.startDate) ? user.startDate : "",
     attendanceRequired: user.attendanceRequired !== false,
     annualLeaveHours: Number(user.annualLeaveHours || 0),
     compensatoryLeaveHours: Number(user.compensatoryLeaveHours || 0),
@@ -187,7 +199,7 @@ function createAdminHandlers({
     const name = cleanText(request.data?.name, 120);
     const department = cleanText(request.data?.department, 120);
     const workMode = cleanText(request.data?.workMode, 20) || "office";
-    const regionFields = employeeRegionFields(request.data);
+    const optionalFields = optionalEmployeeFields(request.data);
     const attendanceRequired = request.data?.attendanceRequired !== false;
     const email = cleanText(request.data?.email, 320).toLowerCase();
     const password = String(request.data?.password || "");
@@ -216,7 +228,7 @@ function createAdminHandlers({
         department,
         role: "employee",
         workMode,
-        ...regionFields,
+        ...optionalFields,
         attendanceRequired,
         annualLeaveHours: 56,
         compensatoryLeaveHours: 0,
@@ -237,7 +249,7 @@ function createAdminHandlers({
       targetUserId: authUser.uid,
       department,
       email,
-      ...regionFields
+      ...optionalFields
     });
     return { userId: authUser.uid };
   }
@@ -254,7 +266,7 @@ function createAdminHandlers({
     const name = cleanText(request.data?.name, 120);
     const department = cleanText(request.data?.department, 120);
     const workMode = cleanText(request.data?.workMode, 20) || "office";
-    const regionFields = employeeRegionFields(request.data);
+    const optionalFields = optionalEmployeeFields(request.data);
     const attendanceRequired = request.data?.attendanceRequired !== false;
     if (!name || !department || !ROLES.has(role) || !WORK_MODES.has(workMode)) {
       throw new HttpsError("invalid-argument", "姓名、部門或角色設定不正確。");
@@ -273,7 +285,7 @@ function createAdminHandlers({
       department,
       role,
       workMode,
-      ...regionFields,
+      ...optionalFields,
       attendanceRequired,
       managerId,
       managerName: await relatedUserName(managerId),

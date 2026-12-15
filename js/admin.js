@@ -33,6 +33,7 @@ import { requestManualAttendanceCorrection, validManualAttendanceInput } from ".
 import { createTaiwanHolidayImportDialog } from "./taiwan-holiday-import-dialog.js";
 import { createTyphoonLeaveRefundDialog } from "./typhoon-leave-refund-dialog.js";
 import { WORK_REGION_LABELS, normalizeWorkRegion, workRegionLabel } from "./work-regions.js";
+import { isBeforeStartDate, normalizeStartDate } from "./employment.js";
 
 const mode = document.body.dataset.adminMode;
 const titleMap = {
@@ -230,6 +231,10 @@ async function renderHome() {
   ]);
   const userRows = users.docs.map((item) => ({ id: item.id, ...item.data() }));
   const usersById = Object.fromEntries(userRows.map((user) => [user.id, user]));
+  const attendanceCount = attendance.docs.filter((doc) => {
+    const record = doc.data();
+    return !isBeforeStartDate(record.date, usersById[record.userId]?.startDate);
+  }).length;
   const visibleLeavePending = leavePending.docs
     .map((item) => ({ id: item.id, ...item.data() }))
     .filter((item) => item.status === "pending")
@@ -243,7 +248,7 @@ async function renderHome() {
       <div class="col-md-3"><div class="panel p-3"><div class="muted">員工數</div><div class="stat-value">${userRows.length}</div></div></div>
       <div class="col-md-3"><div class="panel p-3"><div class="muted">請假待審</div><div class="stat-value">${visibleLeavePending.length}</div></div></div>
       <div class="col-md-3"><div class="panel p-3"><div class="muted">加班待審</div><div class="stat-value">${visibleOvertimePending.length}</div></div></div>
-      <div class="col-md-3"><div class="panel p-3"><div class="muted">出勤彙總</div><div class="stat-value">${attendance.size}</div></div></div>
+      <div class="col-md-3"><div class="panel p-3"><div class="muted">出勤彙總</div><div class="stat-value">${attendanceCount}</div></div></div>
     </div>
     <div class="panel p-3 mb-4">
       <h2 class="h5 mb-3">快速操作</h2>
@@ -310,7 +315,7 @@ async function setupAdminLateStatistics(userRows) {
   const allLateRecords = Array.isArray(calendarData?.lateRecords)
     ? calendarData.lateRecords.filter((item) => {
       const user = visibleUsers.get(item.userId);
-      if (!user) return false;
+      if (!user || isBeforeStartDate(item.date, user.startDate)) return false;
       if (!normalizeWorkRegion(user.workRegion) && workSettings.typhoonDays?.some((day) => day.date === item.date)) return false;
       return !findTyphoonDay(item.date, workSettings.typhoonDays, user.workRegion);
     })
@@ -530,6 +535,10 @@ async function renderEmployees() {
             </select>
           </div>
           <div class="col-md-6">
+            <label class="form-label" for="createEmployeeStartDate">到職日期</label>
+            <input class="form-control" id="createEmployeeStartDate" type="date" min="0001-01-01" max="9999-12-31">
+          </div>
+          <div class="col-md-6">
             <label class="form-label" for="createEmployeeWorkMode">工作型態</label>
             <select class="form-select" id="createEmployeeWorkMode">
               <option value="office" selected>內勤（限公司打卡據點）</option>
@@ -602,6 +611,8 @@ async function renderEmployees() {
   content.querySelectorAll("[data-save-user]").forEach((button) => {
     button.addEventListener("click", async () => {
       const tr = button.closest("[data-id]");
+      const startDateInput = tr.querySelector('[data-field="startDate"]');
+      if (!startDateInput.reportValidity()) return;
       const payload = {};
       tr.querySelectorAll("[data-field]").forEach((input) => {
         const field = input.dataset.field;
@@ -617,6 +628,7 @@ async function renderEmployees() {
         else payload[field] = input.value.trim();
       });
       if (payload.workRegion === tr.dataset.workRegion) delete payload.workRegion;
+      if (payload.startDate === startDateInput.defaultValue) delete payload.startDate;
       button.disabled = true;
       try {
         await callSecureFunction("updateEmployee", {
@@ -624,6 +636,7 @@ async function renderEmployees() {
           ...payload
         });
         tr.dataset.workRegion = normalizeWorkRegion(payload.workRegion ?? tr.dataset.workRegion);
+        if (Object.hasOwn(payload, "startDate")) startDateInput.defaultValue = payload.startDate;
         applyEmployeeFilters();
         showToast("員工資料已更新", "success");
       } catch (error) {
@@ -681,6 +694,10 @@ function employeeEditorCard(row, users, shifts) {
           <select class="form-select form-select-sm" data-field="workRegion">
             ${employeeRegionOptions(workRegion)}
           </select>
+        </label>
+        <label class="employee-field">
+          <span class="form-label d-block">到職日期</span>
+          <input class="form-control form-control-sm" type="date" data-field="startDate" min="0001-01-01" max="9999-12-31" value="${normalizeStartDate(row.startDate)}">
         </label>
       </div>
       <details class="employee-editor-more" open>
@@ -979,7 +996,7 @@ function buildTodayMissingClockInUsers(users, attendanceRows, settings, today) {
   );
   const shifts = normalizeWorkShifts(settings);
   const requiredUsers = users
-    .filter((user) => user.isActive !== false && user.attendanceRequired !== false)
+    .filter((user) => user.isActive !== false && user.attendanceRequired !== false && !isBeforeStartDate(today, user.startDate))
     .map((user) => {
       const shift = shifts.find((item) => item.id === user.defaultShiftId) || shifts[0] || {};
       return { ...user, shiftName: shift.name || "未設定班別", workStart: shift.workStart || "-",
@@ -1094,6 +1111,9 @@ function renderSelectedAttendance(userId, usersById, allAttendanceRows, allLeave
   }
 
   const user = usersById[userId] || {};
+  const startDate = normalizeStartDate(user.startDate);
+  const periodEnd = localDateKey(new Date(period.year, period.month, 0));
+  const reportThrough = periodEnd < todayKey() ? periodEnd : todayKey();
   const attendanceRows = allAttendanceRows.filter((row) => row.userId === userId && isRowInPeriod(row, period));
   const leaveRows = allLeaveRows.filter((row) => row.userId === userId && isLeaveInPeriod(row, period));
   const userApprovedLeaves = approvedLeaveRows.filter((row) => row.userId === userId);
@@ -1107,7 +1127,7 @@ function renderSelectedAttendance(userId, usersById, allAttendanceRows, allLeave
   });
   const sequencesByDate = new Map([...recordsByDate].map(([date, rows]) => [date, analyzeAttendanceSequence(rows)]));
 
-  periodLabel.textContent = `${period.year} 年 ${period.month} 月 - ${user.name || user.email || "已選員工"}`;
+  periodLabel.textContent = `${period.year} 年 ${period.month} 月 - ${user.name || user.email || "已選員工"}${startDate ? ` · 到職日期 ${startDate}` : ""}`;
   leavePeriodLabel.textContent = `${period.year} 年 ${period.month} 月 - ${user.name || user.email || "已選員工"}`;
   summaryBadge.className = "badge text-bg-primary";
   summaryBadge.textContent = `${user.name || user.email || "已選員工"}，${summaryRows.length} 天`;
@@ -1137,7 +1157,7 @@ function renderSelectedAttendance(userId, usersById, allAttendanceRows, allLeave
       <td>${summaryStatusBadge(row)}${row.typhoonStatus && row.typhoonStatus !== row.status ? `<div class="small muted mt-1">${summaryStatusText(row.typhoonStatus)}</div>` : ""}</td>
       <td>${manualPunchActionHtml(row)}</td>
     </tr>`;
-  }).join("") : `<tr><td colspan="11" class="muted">此員工尚無出勤資料</td></tr>`;
+  }).join("") : `<tr><td colspan="11" class="muted">${isBeforeStartDate(reportThrough, startDate) ? "所選期間尚無到職後的出勤日期。" : "此員工尚無出勤資料"}</td></tr>`;
 
   summaryBody.querySelectorAll("[data-manual-punch]").forEach((button) => {
     button.addEventListener("click", async () => {
@@ -1157,7 +1177,8 @@ function renderSelectedAttendance(userId, usersById, allAttendanceRows, allLeave
 
   detailBody.innerHTML = attendanceRows.length ? attendanceRows.map((row) => {
     const date = row.date || dateKeyFromTimestamp(row.timestamp);
-    const effectiveStatus = attendanceRecordStatusForReport(row, user, settings, userApprovedLeaves, sequencesByDate.get(date));
+    const statusHtml = isBeforeStartDate(date, startDate) ? '<span class="badge text-bg-secondary">到職前紀錄</span>'
+      : badge(attendanceRecordStatusForReport(row, user, settings, userApprovedLeaves, sequencesByDate.get(date)));
     return `<tr>
       <td>${fmtDateTime(row.timestamp)}</td>
       <td>${row.userName || user.name || "-"}</td>
@@ -1165,7 +1186,7 @@ function renderSelectedAttendance(userId, usersById, allAttendanceRows, allLeave
       <td>${row.department || user.department || "-"}</td>
       <td>${row.shiftName || "-"}</td>
       <td>${row.type === "checkIn" ? "簽到" : "簽退"}</td>
-      <td>${badge(effectiveStatus)}</td>
+      <td>${statusHtml}</td>
       <td>${mapLink(row.latitude, row.longitude)}</td>
       ${adminProfile.role === "admin" ? `<td><button class="btn btn-sm btn-outline-danger" type="button" data-delete-attendance="${escapeHtml(row.id)}">刪除</button></td>` : ""}
     </tr>`;
@@ -1302,10 +1323,11 @@ function bindCreateEmployeeForm() {
     const password = qs("#createEmployeePassword").value;
     const workMode = qs("#createEmployeeWorkMode").value;
     const workRegion = qs("#createEmployeeWorkRegion").value;
+    const startDate = qs("#createEmployeeStartDate").value;
     submitButton.disabled = true;
 
     try {
-      await createEmployeeAccount({ name, department, email, password, workMode, workRegion });
+      await createEmployeeAccount({ name, department, email, password, workMode, workRegion, startDate });
       showToast(`已建立 ${name} 的員工帳號`, "success");
       form.reset();
       await renderEmployees();
@@ -1316,8 +1338,8 @@ function bindCreateEmployeeForm() {
   });
 }
 
-async function createEmployeeAccount({ name, department, email, password, workMode, workRegion }) {
-  await callSecureFunction("createEmployeeAccount", { name, department, email, password, workMode, workRegion });
+async function createEmployeeAccount({ name, department, email, password, workMode, workRegion, startDate }) {
+  await callSecureFunction("createEmployeeAccount", { name, department, email, password, workMode, workRegion, startDate });
 }
 
 function authErrorMessage(error) {
@@ -1576,6 +1598,11 @@ function buildAttendancePrintRows(user, summaryRows, attendanceRows, approvedLea
       continue;
     }
     const date = `${period.year}-${String(period.month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+    const weekday = weekdayShort(new Date(`${date}T00:00:00`));
+    if (isBeforeStartDate(date, user.startDate)) {
+      rows.push({ day, weekday, isRestDay: true, note: "到職前" });
+      continue;
+    }
     const summary = summaryByDate.get(date);
     const typhoonStatus = summary?.typhoonStatus || attendanceTyphoonStatus(date, user, settings);
     const canCorrectDailyHours = correctDailyHours && !summary?.pendingCorrection && !typhoonStatus;
@@ -1596,7 +1623,7 @@ function buildAttendancePrintRows(user, summaryRows, attendanceRows, approvedLea
       : correctedWorkHours;
     rows.push({
       day,
-      weekday: weekdayShort(new Date(`${date}T00:00:00`)),
+      weekday,
       isRestDay: typhoonStatus === "typhoon" || isCompanyRestDay(date, settings),
       ...attendancePrintPunches(date, rowsByDate.get(date) || [], settings, {
         enabled: canCorrectDailyHours && user.workMode === "field",
@@ -1956,7 +1983,7 @@ function buildAttendanceSummaryRows(attendanceRows, user, settings, approvedLeav
   const groups = new Map();
   attendanceRows.forEach((row) => {
     const date = row.date || dateKeyFromTimestamp(row.timestamp);
-    if (!date) return;
+    if (!date || isBeforeStartDate(date, user.startDate)) return;
     if (!groups.has(date)) groups.set(date, []);
     groups.get(date).push(row);
   });
@@ -2022,6 +2049,7 @@ function attendanceSummaryDates(period, user, settings) {
   for (let day = 1; day <= daysInMonth; day += 1) {
     const date = new Date(period.year, period.month - 1, day);
     const dateKey = localDateKey(date);
+    if (isBeforeStartDate(dateKey, user.startDate)) continue;
     if (attendanceTyphoonStatus(dateKey, user, settings) || (dateKey <= today && !isCompanyRestDay(dateKey, settings))) dates.push(dateKey);
   }
   return dates;

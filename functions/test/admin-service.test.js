@@ -96,7 +96,7 @@ test("審核跨颱風假的假單時核對適用地區與時數，保留已免�
   assert.equal(unaffected.documents.get("leaveRequests/typhoon-review").typhoonExcludedDates, undefined);
 });
 
-test("員工新增與編輯可設定地區，舊版呼叫省略欄位時保留原設定", async () => {
+test("員工新增與編輯可設定地區與到職日期，省略欄位時保留原設定", async () => {
   const db = fakeFirestore({});
   const auditRows = [];
   const auth = {
@@ -124,27 +124,45 @@ test("員工新增與編輯可設定地區，舊版呼叫省略欄位時保留�
     () => handlers.createEmployeeAccount({ auth: authContext, data: { ...newEmployee, workRegion: "east" } }),
     { code: "invalid-argument" }
   );
+  await assert.rejects(
+    () => handlers.createEmployeeAccount({ auth: authContext, data: { ...newEmployee, startDate: "2027-02-29" } }),
+    { code: "invalid-argument" }
+  );
   assert.equal(db.documents.has("users/u1"), false);
 
-  await handlers.createEmployeeAccount({ auth: authContext, data: { ...newEmployee, workRegion: "north" } });
+  await handlers.createEmployeeAccount({ auth: authContext, data: { ...newEmployee, workRegion: "north", startDate: "2026-12-15" } });
   assert.equal(db.documents.get("users/u1").workRegion, "north");
+  assert.equal(db.documents.get("users/u1").startDate, "2026-12-15");
+  assert.equal(auditRows.at(-1).details.startDate, "2026-12-15");
 
   await handlers.updateEmployee({ auth: authContext, data: editEmployee });
   assert.equal(db.documents.get("users/u1").workRegion, "north");
+  assert.equal(db.documents.get("users/u1").startDate, "2026-12-15");
 
   await assert.rejects(
     () => handlers.updateEmployee({ auth: authContext, data: { ...editEmployee, workRegion: ["north"] } }),
     { code: "invalid-argument" }
   );
   assert.equal(db.documents.get("users/u1").workRegion, "north");
+  for (const startDate of [null, ["2027-01-01"], "2027-01-01T00:00:00Z", "2027-1-1"]) {
+    await assert.rejects(
+      () => handlers.updateEmployee({ auth: authContext, data: { ...editEmployee, startDate } }),
+      { code: "invalid-argument" }
+    );
+  }
+  assert.equal(db.documents.get("users/u1").startDate, "2026-12-15");
 
-  await handlers.updateEmployee({ auth: authContext, data: { ...editEmployee, workRegion: "central" } });
+  await handlers.updateEmployee({ auth: authContext, data: { ...editEmployee, workRegion: "central", startDate: "2028-02-29" } });
   assert.equal(db.documents.get("users/u1").workRegion, "central");
+  assert.equal(db.documents.get("users/u1").startDate, "2028-02-29");
   assert.equal(auditRows.at(-1).details.before.workRegion, "north");
   assert.equal(auditRows.at(-1).details.after.workRegion, "central");
+  assert.equal(auditRows.at(-1).details.before.startDate, "2026-12-15");
+  assert.equal(auditRows.at(-1).details.after.startDate, "2028-02-29");
 
-  await handlers.updateEmployee({ auth: authContext, data: { ...editEmployee, workRegion: "" } });
+  await handlers.updateEmployee({ auth: authContext, data: { ...editEmployee, workRegion: "", startDate: "" } });
   assert.equal(db.documents.get("users/u1").workRegion, "");
+  assert.equal(db.documents.get("users/u1").startDate, "");
 });
 
 function typhoonRefundFixture(overrides = {}) {
