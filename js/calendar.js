@@ -182,7 +182,7 @@ function renderLeaveCalendar(year, month, monthStart, monthEnd, events, companyE
       listItems.push(`<div class="calendar-list-item${isToday ? " is-today" : ""}${isRestDay && !isWeekendRest ? " is-rest-day" : ""}${isWeekendRest ? " is-weekend-rest" : ""}${isMakeupWorkDay ? " is-makeup-work-day" : ""}" data-calendar-date="${dateKey}"${isToday ? ' aria-current="date"' : ""}>
         <div class="calendar-list-date">
           <span class="calendar-list-day">${day}</span>
-          <div class="calendar-list-date-meta"><span class="calendar-list-week">${days[date.getDay()]}</span>${todayLabel}</div>
+          <span class="calendar-list-week">${days[date.getDay()]}</span>
         </div>
         <div class="calendar-list-events">
           ${workDayStatusListHtml(workDay)}

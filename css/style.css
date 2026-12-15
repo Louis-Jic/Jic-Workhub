@@ -1459,14 +1459,6 @@ body {
   line-height: 1;
 }
 
-.calendar-list-date-meta {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  flex-wrap: wrap;
-  gap: 2px 4px;
-}
-
 .calendar-list-week {
   display: block;
   color: var(--jm-muted);
