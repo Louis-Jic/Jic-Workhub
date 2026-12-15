@@ -169,7 +169,7 @@ function renderLeaveCalendar(year, month, monthStart, monthEnd, events, companyE
     const dayEvents = events.filter((item) => isEventOnDate(item, date));
     const dayCompanyEvents = companyEvents.filter((item) => isCompanyEventOnDate(item, dateKey));
     cells.push(`<div class="calendar-cell${isToday ? " is-today" : ""}${isRestDay && !isWeekendRest ? " is-rest-day" : ""}${isWeekendRest ? " is-weekend-rest" : ""}${isMakeupWorkDay ? " is-makeup-work-day" : ""}" data-calendar-date="${dateKey}"${isToday ? ' aria-current="date"' : ""}>
-      <div class="calendar-day-heading"><span class="fw-semibold">${day}</span>${workDayStatusHtml(workDay)}</div>
+      <div class="calendar-day-heading"><span class="calendar-date-number fw-semibold">${day}</span>${workDayStatusHtml(workDay)}</div>
       ${dayCompanyEvents.map((item) => companyEventHtml(item)).join("")}
       ${dayEvents.map((item) => calendarEventHtml(item)).join("")}
     </div>`);
@@ -177,7 +177,7 @@ function renderLeaveCalendar(year, month, monthStart, monthEnd, events, companyE
     if (dayEvents.length || dayCompanyEvents.length || isToday || isRestDay || isMakeupWorkDay) {
       listItems.push(`<div class="calendar-list-item${isToday ? " is-today" : ""}${isRestDay && !isWeekendRest ? " is-rest-day" : ""}${isWeekendRest ? " is-weekend-rest" : ""}${isMakeupWorkDay ? " is-makeup-work-day" : ""}" data-calendar-date="${dateKey}"${isToday ? ' aria-current="date"' : ""}>
         <div class="calendar-list-date">
-          <span class="calendar-list-day">${day}</span>
+          <span class="calendar-date-number calendar-list-day">${day}</span>
           <span class="calendar-list-week">${days[date.getDay()]}</span>
         </div>
         <div class="calendar-list-events">
