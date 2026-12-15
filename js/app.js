@@ -11,7 +11,6 @@ import {
   getDocs,
   query,
   setDoc,
-  updateDoc,
   serverTimestamp,
   where
 } from "https://www.gstatic.com/firebasejs/11.10.0/firebase-firestore.js";
@@ -304,14 +303,6 @@ export async function getWorkSettings() {
     lateGraceMinutes: 5
   };
   return defaults;
-}
-
-export async function updateProfileFields(userId, fields) {
-  await updateDoc(doc(db, "users", userId), {
-    name: fields.name,
-    ...(fields.phone !== undefined ? { phone: fields.phone } : {}),
-    updatedAt: serverTimestamp()
-  });
 }
 
 export function showToast(message, variant = "primary") {

@@ -3,11 +3,8 @@ import {
   getWorkSettings,
   mountPageShell,
   qs,
-  renderShellProfile,
   requireAuth,
-  roleLabels,
-  showToast,
-  updateProfileFields
+  roleLabels
 } from "./app.js";
 import { normalizeStartDate } from "./employment.js";
 import { workRegionLabel } from "./work-regions.js";
@@ -21,15 +18,9 @@ qs("#pageContent").innerHTML = `
     <div class="col-lg-6">
       <section class="panel p-3 p-md-4 h-100" aria-labelledby="profileBasicTitle">
         <h2 class="h5 mb-3" id="profileBasicTitle">基本資料</h2>
-        <form id="profileForm" class="mb-3">
-          <label class="form-label" for="name">姓名</label>
-          <div class="d-flex gap-2">
-            <input class="form-control" id="name" value="${escapeHtml(profile.name || "")}" autocomplete="name" required>
-            <button class="btn btn-primary text-nowrap" type="submit">儲存</button>
-          </div>
-        </form>
         <dl class="row g-3 mb-0">
           ${profileDetails([
+            ["姓名", profile.name],
             ["Email", profile.email || profile.authUser?.email],
             ["部門", profile.department],
             ["地區", workRegionLabel(profile.workRegion)],
@@ -67,29 +58,6 @@ qs("#pageContent").innerHTML = `
       </section>
     </div>
   </div>`;
-
-qs("#profileForm").addEventListener("submit", async (event) => {
-  event.preventDefault();
-  const nameInput = qs("#name");
-  const name = nameInput.value.trim();
-  if (!name) {
-    showToast("請填寫姓名", "warning");
-    nameInput.focus();
-    return;
-  }
-  const submitButton = event.currentTarget.querySelector("button[type=submit]");
-  submitButton.disabled = true;
-  try {
-    await updateProfileFields(profile.id, { name });
-    renderShellProfile({ ...profile, name });
-    nameInput.value = name;
-    showToast("個人資料已更新", "success");
-  } catch {
-    showToast("個人資料儲存失敗，請稍後重試", "danger");
-  } finally {
-    submitButton.disabled = false;
-  }
-});
 
 if (profile.attendanceRequired !== false) {
   const shiftDetail = qs("#profileWorkShift");

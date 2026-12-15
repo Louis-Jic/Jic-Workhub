@@ -56,14 +56,14 @@ test("Firestore rules enforce attendance ownership and server-only writes", { sk
   }
 });
 
-test("Employee profile bootstrap cannot grant leave balance or elevated role", { skip: !emulatorAvailable }, async () => {
+test("Employees can bootstrap and read their profiles but cannot edit them or grant privileges", { skip: !emulatorAvailable }, async () => {
   const { initializeTestEnvironment, assertFails, assertSucceeds } = require("@firebase/rules-unit-testing");
   const testEnv = await initializeTestEnvironment({
     projectId: "jimmore-hr-profile-rules-test",
     firestore: { rules: fs.readFileSync(path.resolve(__dirname, "../../firestore.rules"), "utf8") }
   });
   try {
-    const { doc, setDoc, serverTimestamp } = require("firebase/firestore");
+    const { doc, getDoc, setDoc, serverTimestamp, updateDoc } = require("firebase/firestore");
     const employeeDb = testEnv.authenticatedContext("new-employee", {
       email: "employee@example.com"
     }).firestore();
@@ -82,6 +82,9 @@ test("Employee profile bootstrap cannot grant leave balance or elevated role", {
       updatedAt: serverTimestamp()
     };
     await assertSucceeds(setDoc(profileRef, safeProfile));
+    await assertSucceeds(getDoc(profileRef));
+    await assertFails(updateDoc(profileRef, { name: "自行改名", updatedAt: serverTimestamp() }));
+    await assertFails(updateDoc(profileRef, { phone: "0000", updatedAt: serverTimestamp() }));
     await testEnv.withSecurityRulesDisabled(async (context) => {
       const { deleteDoc } = require("firebase/firestore");
       await deleteDoc(doc(context.firestore(), "users/new-employee"));

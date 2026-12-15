@@ -60,10 +60,7 @@ service cloud.firestore {
         ])
         && request.resource.data.workMode in ['office', 'field']
         && request.resource.data.attendanceRequired == true;
-      allow update: if owns(userId)
-        && request.resource.data.diff(resource.data).affectedKeys()
-          .hasOnly(['name', 'phone', 'updatedAt']);
-      allow delete: if false;
+      allow update, delete: if false;
     }
 
     match /attendance/{recordId} {
