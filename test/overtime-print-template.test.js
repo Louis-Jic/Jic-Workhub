@@ -57,6 +57,53 @@ for (const { label, form, document } of [
   });
 }
 
+test("請假單在管理端和員工端都列印核准當下的姓名，並跳脫特殊字元", () => {
+  const row = {
+    ...approvedRequest,
+    approvedBy: "reviewer",
+    approvedByName: " 林<核准人> & 王 ",
+    managerName: "直屬主管",
+    proxyUserName: "職務代理人"
+  };
+  for (const render of [leavePrintFormHtml, leavePrintDocumentHtml]) {
+    const html = render(row, { approver: { id: "reviewer", name: "改名後" } });
+    assert.match(html, /核准簽章<\/td>\s*<td [^>]*class="sign">林&lt;核准人&gt; &amp; 王<\/td>/);
+    assert.doesNotMatch(html, /<核准人>|改名後/);
+  }
+});
+
+test("舊假單只用與實際核准帳號相符的姓名補簽章", () => {
+  const row = {
+    ...approvedRequest,
+    approvedBy: "reviewer",
+    approvedByName: " ",
+    managerId: "manager",
+    managerName: "直屬主管"
+  };
+  for (const render of [leavePrintFormHtml, leavePrintDocumentHtml]) {
+    const approver = { id: "reviewer", name: "實際核准人" };
+    assert.match(render(row, { approver }), /class="sign">實際核准人<\/td>/);
+    const emailOnly = { ...row, approvedByName: "reviewer@example.test" };
+    assert.match(render(emailOnly, { approver }), /class="sign">實際核准人<\/td>/);
+    assert.match(render(emailOnly), /class="sign"><\/td>/);
+    assert.match(render(row), /class="sign"><\/td>/);
+    assert.match(render(row, { approver: { id: "manager", name: "直屬主管" } }), /class="sign"><\/td>/);
+    assert.match(render({ ...row, approvedBy: "" }, { approver }), /class="sign"><\/td>/);
+  }
+});
+
+test("待審、駁回及無效假單即使有審核者資料也不印核准簽章", () => {
+  for (const status of ["pending", "rejected", "voided"]) {
+    const row = { ...approvedRequest, status, approvedBy: "reviewer", approvedByName: "審核者" };
+    for (const render of [leavePrintFormHtml, leavePrintDocumentHtml]) {
+      const html = render(row, { approver: { id: "reviewer", name: "審核者" } });
+      assert.match(html, /class="sign"><\/td>/);
+      assert.doesNotMatch(html, /審核者/);
+      if (status === "voided") assert.match(html, /本假單已無效/);
+    }
+  }
+});
+
 test("加班單共用 A4 半頁版型保留原核准欄位與時數", () => {
   const html = overtimePrintFormHtml(approvedRequest);
 

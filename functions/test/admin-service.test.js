@@ -67,6 +67,25 @@ function handlersFor(db, calls, role = "admin", overrides = {}) {
   });
 }
 
+test("請假核准人取自登入的審核者，即使直屬主管或送出資料的姓名不同", async () => {
+  const db = fakeFirestore({
+    "users/u1": { name: "申請人" },
+    "leaveRequests/leave1": {
+      userId: "u1", managerId: "manager", managerName: "直屬主管",
+      leaveType: "personal", status: "pending", hours: 2,
+      startTime: "2026-12-14T09:00:00+08:00", endTime: "2026-12-14T11:00:00+08:00"
+    }
+  });
+  const handlers = handlersFor(db, { daily: [], guard: [] });
+  await handlers.reviewHrRequest({
+    auth: { uid: "actor" },
+    data: { collectionName: "leaveRequests", requestId: "leave1", status: "approved", approvedByName: "其他人" }
+  });
+  const leave = db.documents.get("leaveRequests/leave1");
+  assert.equal(leave.approvedBy, "actor");
+  assert.equal(leave.approvedByName, "管理員");
+});
+
 test("審核跨颱風假的假單時核對適用地區與時數，保留已免扣的日期", async () => {
   const makeDb = (workRegion, hours) => fakeFirestore({
     "users/u1": { workRegion, annualLeaveHours: 24 },

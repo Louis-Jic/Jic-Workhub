@@ -169,6 +169,7 @@ function openLeavePrintView(row) {
   }
   popup.document.open();
   popup.document.write(leavePrintDocumentHtml(row, {
+    approver: row.approvedBy === profile.id ? profile : proxyCandidates.find((user) => user.id === row.approvedBy),
     standardHours: settings.standardHours || 8,
     fallbackName: profile.name || "",
     fallbackDepartment: profile.department || ""

@@ -20,7 +20,7 @@ export const leavePrintStyles = `
   .leave-print-sheet .period-line { display: flex; align-items: center; justify-content: space-between; gap: .6mm; width: 100%; }
   .leave-print-sheet .period-prefix { font-weight: 700; }
   .leave-print-sheet .hours-cell { font-size: 12pt; letter-spacing: .12em; }
-  .leave-print-sheet .sign { height: 20mm; vertical-align: top; }
+  .leave-print-sheet .sign { height: 20mm; text-align: center; font-size: 14pt; }
   .leave-print-sheet .note { height: 21mm; vertical-align: top; padding: 3mm 4mm; }
   .leave-print-sheet .void-banner { margin: 2mm 0 4mm; padding: 3mm; border: 2px solid #c00; color: #c00; text-align: center; font: 700 18pt "Microsoft JhengHei", sans-serif; }
   .leave-print-sheet .void-banner small { display: block; margin-top: 1mm; font-size: 10pt; font-weight: 500; }
@@ -29,6 +29,20 @@ export const leavePrintStyles = `
     .leave-print-sheet .form-copy { break-inside: avoid; }
   }
 `;
+
+function signatureName(value) {
+  // 舊資料可能只有審核帳號的電子信箱。
+  return typeof value === "string" && !value.includes("@") ? value.trim() : "";
+}
+
+export function leaveApproverName(row, approver) {
+  // 駁回也會記錄審核者，只有核准的假單可用這些欄位簽章。
+  if (row.status !== "approved") return "";
+  const recorded = signatureName(row.approvedByName);
+  if (recorded) return recorded;
+  if (!row.approvedBy || approver?.id !== row.approvedBy) return "";
+  return signatureName(approver.name);
+}
 
 export function leavePrintFormHtml(row, options = {}) {
   const { dateText, weekday } = formatPrintApplicationDate(row.createdAt);
@@ -80,7 +94,7 @@ export function leavePrintFormHtml(row, options = {}) {
         </tr>
         <tr>
           <td class="label" colspan="2">核准簽章</td>
-          <td colspan="6" class="sign"></td>
+          <td colspan="6" class="sign">${escapeHtml(leaveApproverName(row, options.approver))}</td>
         </tr>
         <tr>
           <td class="label" colspan="2">備註</td>
