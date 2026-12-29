@@ -9,6 +9,7 @@ import {
 import { db, requireAuth, bindLogout, mountPageShell, qs, badge, fmtDateTime, getWorkSettings, showToast } from "./app.js";
 import { calculateDailyOvertimeHours, fullDayOvertimeRangeValues } from "./overtime-hours.js";
 import { overtimePrintDocumentHtml } from "./overtime-print-template.js";
+import { mountSheepSeason } from "./sheep-season.js";
 
 mountPageShell("加班申請", "建立加班單並選擇是否轉補休");
 const profile = await requireAuth();
@@ -19,7 +20,7 @@ bindLogout();
 
 qs("#pageContent").innerHTML = `
   <div class="row g-3">
-    <div class="col-lg-5">
+    <div class="col-lg-5" data-sheep-space="request">
       <form class="panel p-3" id="overtimeForm">
         <h2 class="h5 mb-3">新增加班單</h2>
         <div class="form-check form-switch mb-3">
@@ -48,7 +49,7 @@ qs("#pageContent").innerHTML = `
         <button class="btn btn-primary w-100">送出申請</button>
       </form>
     </div>
-    <div class="col-lg-7">
+    <div class="col-lg-7" data-sheep-space="request">
       <div class="panel p-3">
         <h2 class="h5 mb-3">我的加班紀錄</h2>
         <div class="table-responsive"><table class="table align-middle mb-0">
@@ -283,3 +284,4 @@ qs("#overtimeStartDate").addEventListener("change", () => {
 qs("#overtimeEndDate").addEventListener("change", updateHoursPreview);
 syncOvertimeInputMode();
 await render();
+mountSheepSeason();

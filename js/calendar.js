@@ -1,5 +1,6 @@
 import { requireAuth, bindLogout, mountPageShell, qs, leaveTypeLabel, callSecureFunction } from "./app.js";
 import { workRegionLabel } from "./work-regions.js";
+import { mountSheepSeason } from "./sheep-season.js";
 
 mountPageShell("休假行事曆", "檢視已核准請假的團隊排程");
 await requireAuth();
@@ -138,6 +139,7 @@ qs("#calendarDetailDialog").addEventListener("click", (event) => {
 });
 
 renderCalendarMonth();
+mountSheepSeason();
 
 function renderCalendarMonth() {
   const year = visibleMonth.getFullYear();

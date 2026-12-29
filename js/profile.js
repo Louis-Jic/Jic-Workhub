@@ -8,6 +8,7 @@ import {
 } from "./app.js";
 import { normalizeStartDate } from "./employment.js";
 import { workRegionLabel } from "./work-regions.js";
+import { mountSheepSeason } from "./sheep-season.js";
 
 mountPageShell("個人資料", "檢視基本資料、出勤設定與假別餘額");
 const profile = await requireAuth();
@@ -58,6 +59,8 @@ qs("#pageContent").innerHTML = `
       </section>
     </div>
   </div>`;
+
+mountSheepSeason();
 
 if (profile.attendanceRequired !== false) {
   const shiftDetail = qs("#profileWorkShift");

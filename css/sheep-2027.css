@@ -1,0 +1,139 @@
+/* 啟用月份才會符合選擇器，兩張小羊圖不會同時載入。 */
+.page-wrap[data-sheep-season="january"] {
+  --sheep-art: url("../assets/sheep-2027/january.webp");
+  --sheep-sky: #ffe4ae;
+  --sheep-light: #fffcef;
+  --sheep-edge: #ffe1b2;
+}
+
+.page-wrap[data-sheep-season="february"] {
+  --sheep-art: url("../assets/sheep-2027/february.webp");
+  --sheep-sky: #ffcfcd;
+  --sheep-light: #fff6ef;
+  --sheep-edge: #ffbfb7;
+}
+
+.content:has(> .page-wrap[data-sheep-season]) {
+  display: flex;
+  flex-direction: column;
+}
+
+.page-wrap[data-sheep-season] {
+  flex: 1;
+  width: 100%;
+  max-width: none;
+  background:
+    linear-gradient(145deg, var(--sheep-sky), var(--sheep-light) 46%, var(--sheep-edge)),
+    url("../assets/sheep-2027/clouds.webp") center top / 640px auto repeat;
+  background-blend-mode: multiply;
+}
+
+.sheep-art {
+  position: relative;
+  container-type: size;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.sheep-art::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: var(--sheep-light) var(--sheep-art) center / contain no-repeat;
+  background-blend-mode: multiply;
+  mask-image: radial-gradient(ellipse closest-side, #000 76%, transparent 102%);
+}
+
+/* 行事曆、個人資料與窄螢幕只在全部內容之後顯示小羊。 */
+.page-wrap > .sheep-art {
+  width: min(100%, 400px);
+  height: min(52vw, 216px);
+  margin: 16px auto 0;
+}
+
+[data-sheep-space] > .sheep-art {
+  display: none;
+}
+
+@media (min-width: 992px) {
+  .page-wrap[data-sheep-season] {
+    /* 底紋延伸到兩側，卡片仍沿用原本 1180px 的版心。 */
+    padding-inline: max(24px, (100% - 1180px) / 2 + 24px);
+  }
+
+  .page-wrap[data-sheep-season]:has([data-sheep-space]) > .sheep-art {
+    display: none;
+  }
+
+  [data-sheep-season] [data-sheep-space] {
+    display: flex;
+    flex-direction: column;
+  }
+
+  /* 插畫不參與欄高計算，只有較短的一欄會分到剩餘高度。 */
+  [data-sheep-space] > .sheep-art {
+    display: block;
+    flex: 1 1 0;
+    min-height: 0;
+    max-height: 360px;
+    margin-block: auto;
+    align-self: center;
+    width: min(100%, 460px);
+    top: 8px;
+  }
+
+  [data-sheep-space="request"] > .sheep-art {
+    margin-block: 0;
+    max-height: 304px;
+    top: 10px;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .sheep-art.in-view i {
+    position: absolute;
+    opacity: 0;
+    animation: sheep-glint 3s ease-in-out infinite;
+  }
+
+  .sheep-art.in-view i:nth-child(-n+3) {
+    width: 18px;
+    height: 22px;
+    background: radial-gradient(#fffbd2 6%, #ffc25b 30%, #d8831b 72%);
+    clip-path: polygon(50% 0, 61% 36%, 100% 50%, 61% 62%, 50% 100%, 39% 62%, 0 50%, 39% 36%);
+  }
+
+  .sheep-art.in-view i:nth-child(n+4) {
+    top: 0;
+    width: 10px;
+    height: 15px;
+    border-radius: 85% 15% 78% 25%;
+    background: linear-gradient(125deg, #ffc8ad, #e65a48);
+    animation-name: sheep-drift;
+    animation-duration: 6s;
+  }
+
+  .sheep-art.in-view i:nth-child(1) { left: 19%; top: 14%; }
+  .sheep-art.in-view i:nth-child(2) { right: 12%; top: 24%; animation-delay: -2s; }
+  .sheep-art.in-view i:nth-child(3) { left: 10%; bottom: 16%; animation-delay: -1s; width: 13px; height: 16px; }
+  .sheep-art.in-view i:nth-child(4) { left: 7%; animation-delay: -1s; }
+  .sheep-art.in-view i:nth-child(5) { right: 14%; animation-delay: -3s; }
+  .sheep-art.in-view i:nth-child(6) { left: 15%; animation-delay: -5s; width: 7px; height: 10px; }
+}
+
+@container (height < 130px) {
+  .sheep-art::before, .sheep-art i { display: none; }
+}
+
+@keyframes sheep-glint {
+  0%, 70%, 100% { opacity: 0; transform: scale(.35) rotate(-25deg); }
+  35% { opacity: 1; transform: scale(1.1) rotate(12deg); }
+}
+
+@keyframes sheep-drift {
+  0% { opacity: 0; transform: translate(0, -5cqh) rotate(10deg); }
+  25% { opacity: .85; transform: translate(4cqw, 20cqh) rotate(80deg); }
+  55% { opacity: .72; transform: translate(-3cqw, 55cqh) rotate(170deg); }
+  80% { opacity: .52; transform: translate(4cqw, 78cqh) rotate(245deg); }
+  100% { opacity: 0; transform: translate(1cqw, 100cqh) rotate(320deg); }
+}
