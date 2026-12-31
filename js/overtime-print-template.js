@@ -40,12 +40,14 @@ export function overtimePrintFormHtml(row, options = {}) {
   const requestId = row.id || options.requestId || "-";
   const userName = row.userName || options.fallbackName || "";
   const department = row.department || options.fallbackDepartment || "";
+  const batch = row.status === "approved" && options.batch;
+  const approverName = batch ? batch.approverName : row.approvedByName;
   return `<div class="overtime-print-sheet">
     <div class="form-copy">
       ${row.status === "voided" ? `<div class="void-banner">已無效<small>原因：${escapeHtml(row.voidReason || "未填寫")}</small></div>` : ""}
       <div class="company">竣貿國際股份有限公司</div>
       <div class="title">加班申請單</div>
-      <div class="document-id">單號：${escapeHtml(requestId)}</div>
+      <div class="document-id">${batch ? `<span class="batch-meta">序號 ${escapeHtml(batch.employeeNumber ?? "未編號")}　已核准</span>` : ""}單號：${escapeHtml(requestId)}</div>
       <table aria-label="加班申請單內容">
         <colgroup>
           <col style="width: 12%;">
@@ -93,7 +95,7 @@ export function overtimePrintFormHtml(row, options = {}) {
         </tr>
         <tr>
           <td colspan="2" class="label">核准簽章</td>
-          <td colspan="2" class="signature">${escapeHtml(row.approvedByName || "")}</td>
+          <td colspan="2" class="signature">${escapeHtml(approverName || "")}</td>
           <td colspan="2" class="label">會計人員</td>
           <td colspan="2" class="signature"></td>
         </tr>

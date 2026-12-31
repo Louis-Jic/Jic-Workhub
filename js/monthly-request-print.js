@@ -1,10 +1,11 @@
-import { leaveApproverName, leavePrintFormHtml, leavePrintStyles } from "./leave-print-template.js";
+import { leaveApproverName as requestApproverName, leavePrintFormHtml, leavePrintStyles } from "./leave-print-template.js";
+import { overtimePrintFormHtml, overtimePrintStyles } from "./overtime-print-template.js";
 
 function userFor(usersById, id) {
   return id && Object.hasOwn(usersById, id) ? usersById[id] : null;
 }
 
-export function orderedLeaveEntries(requests, usersById) {
+export function orderedRequestEntries(requests, usersById) {
   return requests.map((row) => {
     const user = userFor(usersById, row.userId);
     const number = user?.employeeNumber;
@@ -27,7 +28,7 @@ export function orderedLeaveEntries(requests, usersById) {
 // 舊單可能只存核准人帳號。沿用單張列印的比對規則，每個缺少姓名的帳號最多補讀一次。
 export async function monthlyApprovers(requests, usersById, viewer, loadApprover) {
   const ids = new Set(requests
-    .filter((row) => row.status === "approved" && !leaveApproverName(row))
+    .filter((row) => row.status === "approved" && !requestApproverName(row))
     .map((row) => row.approvedBy)
     .filter((id) => typeof id === "string" && id && !id.includes("/")));
   const approvers = new Map();
@@ -43,14 +44,16 @@ export async function monthlyApprovers(requests, usersById, viewer, loadApprover
   return approvers;
 }
 
-const previewHtml = `<!doctype html>
+function previewHtml(isLeave, label) {
+  const sheet = isLeave ? ".leave-print-sheet" : ".overtime-print-sheet";
+  return `<!doctype html>
 <html lang="zh-Hant">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>整月假單列印預覽</title>
+  <title>整月${label}列印預覽</title>
   <style>
-    ${leavePrintStyles}
+    ${isLeave ? leavePrintStyles : overtimePrintStyles}
     body { margin: 0; background: #edf1f6; color: #132b43; font: 15px "Microsoft JhengHei", sans-serif; }
     header { position: sticky; top: 0; z-index: 1; background: white; border-bottom: 1px solid #d5dfe9; }
     .controls { max-width: 210mm; margin: auto; display: flex; align-items: center; gap: 12px; padding: 14px; flex-wrap: wrap; }
@@ -60,17 +63,18 @@ const previewHtml = `<!doctype html>
     button { font: inherit; padding: 8px 12px; border-radius: 6px; border: 1px solid #0d6efd; cursor: pointer; color: white; background: #0d6efd; }
     button:disabled { opacity: .5; cursor: default; }
     .paper { width: 210mm; min-height: 297mm; margin: 18px auto; padding: 9mm 12mm; background: white; box-shadow: 0 3px 14px #132b431a; }
-    .leave-print-sheet { padding-top: 4mm; break-inside: avoid; }
-    .leave-print-sheet .form-copy { min-height: 0; padding: 0; }
-    .leave-print-sheet .document-id { display: flex; align-items: baseline; justify-content: space-between; gap: 4mm; font-size: 9pt; overflow-wrap: anywhere; }
+    ${sheet} { padding-top: 4mm; break-inside: avoid; }
+    ${sheet} .form-copy { min-height: 0; padding: 0; }
+    ${sheet} .document-id { display: flex; align-items: baseline; justify-content: space-between; gap: 4mm; font-size: 9pt; overflow-wrap: anywhere; }
     .batch-meta { white-space: nowrap; font-size: 10pt; }
-    .leave-print-sheet .period-label { padding-inline: 1mm; font-size: 10.5pt; }
-    .leave-print-sheet.compact .company { margin-bottom: 1mm; }
-    .leave-print-sheet.compact .title { margin-bottom: 1mm; padding-bottom: .6mm; }
-    .leave-print-sheet.compact td:not(.note, .sign) { height: 9mm; padding-block: 1mm; }
-    .leave-print-sheet.compact .note { padding: 1.5mm 2mm; font-size: 8.5pt; line-height: 1.15; }
-    .paper .leave-print-sheet + .leave-print-sheet { border-top: 1px dashed #9fa8b2; padding-top: 13mm; }
-    .paper .leave-print-sheet:first-child { min-height: 139.5mm; }
+    ${sheet} .period-label { padding-inline: 1mm; font-size: 10.5pt; }
+    .overtime-print-sheet .center:not(.date-cell, .hours-cell) { padding-inline: 1mm; font-size: 10.5pt; }
+    ${sheet}.compact .company { margin-bottom: 1mm; }
+    ${sheet}.compact .title { margin-bottom: 1mm; padding-bottom: .6mm; }
+    ${sheet}.compact td:not(.note, .sign, .description) { height: 9mm; padding-block: 1mm; }
+    ${sheet}.compact :is(.note, .description) { padding: 1.5mm 2mm; font-size: 8.5pt; line-height: 1.15; }
+    .paper ${sheet} + ${sheet} { border-top: 1px dashed #9fa8b2; padding-top: 13mm; }
+    .paper ${sheet}:first-child { min-height: 139.5mm; }
     @media screen { main { overflow-x: auto; } }
     @media print {
       header { display: none; }
@@ -83,12 +87,13 @@ const previewHtml = `<!doctype html>
 <body>
   <header>
     <div class="controls">
-      <div class="heading"><h1></h1><div id="count" role="status">正在整理假單…</div></div>
+      <div class="heading"><h1></h1><div id="count" role="status">正在整理${label}…</div></div>
       <button type="button" disabled>列印／另存 PDF</button>
     </div>
   </header>
   <main></main>
 </body></html>`;
+}
 
 function paginate(host) {
   // 先量測實際字型，僅縮排超出半頁的長單。仍放不下時保留全文並獨立成頁。
@@ -109,34 +114,39 @@ function paginate(host) {
   host.replaceChildren(pages);
 }
 
-export async function openMonthlyLeavePrint({ monthLabel, requests, usersById, viewer, standardHours, loadApprover }) {
+export async function openMonthlyRequestPrint({ collectionName, monthLabel, requests, usersById, viewer, standardHours, loadApprover }) {
+  const isLeave = collectionName === "leaveRequests";
+  if (!isLeave && collectionName !== "overtimeRequests") throw new Error("不支援此申請類型。");
+  const label = isLeave ? "假單" : "加班單";
   if (!requests.length || requests.some((row) => row.status !== "approved")) {
-    throw new Error("整批列印僅限已核准的假單。");
+    throw new Error(`整批列印僅限已核准的${label}。`);
   }
   const popup = window.open("", "_blank");
   if (!popup) throw new Error("瀏覽器封鎖列印視窗，請允許彈出視窗後再試一次。");
   popup.opener = null;
   const doc = popup.document;
   doc.open();
-  doc.write(previewHtml);
+  doc.write(previewHtml(isLeave, label));
   doc.close();
   const host = doc.querySelector("main");
   const count = doc.querySelector("#count");
   const print = doc.querySelector("button");
-  doc.title = doc.querySelector("h1").textContent = `${monthLabel} 已核准假單`;
-  const entries = orderedLeaveEntries(requests, usersById);
+  doc.title = doc.querySelector("h1").textContent = `${monthLabel} 已核准${label}`;
+  const entries = orderedRequestEntries(requests, usersById);
   const approvers = await monthlyApprovers(requests, usersById, viewer, loadApprover);
   if (popup.closed) return;
 
-  host.innerHTML = entries.map(({ row, user, employeeNumber }) => leavePrintFormHtml(row, {
-    standardHours,
-    fallbackName: user?.name,
-    fallbackDepartment: user?.department,
-    approver: approvers.get(row.approvedBy),
-    batch: { employeeNumber }
-  })).join("");
+  host.innerHTML = entries.map(({ row, user, employeeNumber }) => {
+    const approver = approvers.get(row.approvedBy);
+    const fallback = { fallbackName: user?.name, fallbackDepartment: user?.department };
+    return isLeave
+      ? leavePrintFormHtml(row, { ...fallback, standardHours, approver, batch: { employeeNumber } })
+      : overtimePrintFormHtml(row, {
+        ...fallback, batch: { employeeNumber, approverName: requestApproverName(row, approver) }
+      });
+  }).join("");
   paginate(host);
-  count.textContent = `${entries.length} 張假單 · ${host.childElementCount} 頁 A4 · 依序號、日期排列`;
+  count.textContent = `${entries.length} 張${label} · ${host.childElementCount} 頁 A4 · 依序號、日期排列`;
   print.addEventListener("click", () => popup.print());
   print.disabled = false;
 }
