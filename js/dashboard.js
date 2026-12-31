@@ -18,7 +18,6 @@ import {
 } from "./app.js";
 import { findTyphoonDay } from "./work-schedule.js";
 import { workRegionLabel } from "./work-regions.js";
-import { mountSheepSeason } from "./sheep-season.js";
 
 mountPageShell("個人儀表板", "今日出勤、假勤與待辦摘要");
 const profile = await requireAuth();
@@ -48,7 +47,7 @@ content.innerHTML = `
         </div>
       </div>
     </div>
-    <div class="col-lg-5" data-sheep-space>
+    <div class="col-lg-5">
       <div class="panel p-3">
         <h2 class="h5 mb-3">個人資訊</h2>
         <dl class="row mb-0">
@@ -119,7 +118,6 @@ qs("#attendanceRows").innerHTML = attendanceSnap.empty
   }).join("");
 
 setupPersonalLateStatistics(attendanceRows, leaveRows, workSettings);
-mountSheepSeason();
 
 function setupPersonalLateStatistics(allAttendance, allLeaves, settings) {
   let visibleMonth = new Date(new Date().getFullYear(), new Date().getMonth(), 1);

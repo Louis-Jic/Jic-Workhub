@@ -26,7 +26,6 @@ import { findSpecialClosure, findTyphoonDay } from "./work-schedule.js";
 import { exceptionRequiresActualTime, explicitCorrectionTime } from "./attendance-exception-time.js";
 import { analyzeAttendanceSequence } from "./attendance-sequence.js";
 import { isBeforeStartDate } from "./employment.js";
-import { mountSheepSeason } from "./sheep-season.js";
 
 mountPageShell("出勤打卡", "GPS 簽到簽退與每日工時判定");
 const profile = await requireAuth();
@@ -83,7 +82,7 @@ qs("#pageContent").innerHTML = `
         </dl>
       </div>
     </div>
-    <div class="col-lg-7" data-sheep-space>
+    <div class="col-lg-7">
       <div class="panel p-3">
         <h2 class="h5 mb-3">今日紀錄</h2>
         <div id="todaySummary" class="mb-3 muted">載入中...</div>
@@ -786,5 +785,4 @@ qs("#retryLocationBtn").addEventListener("click", async () => {
 
 qs("#checkInBtn").addEventListener("click", () => punch("checkIn"));
 qs("#checkOutBtn").addEventListener("click", () => punch("checkOut"));
-mountSheepSeason();
 await Promise.all([render(), renderExceptions()]);

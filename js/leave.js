@@ -10,7 +10,6 @@ import { db, requireAuth, bindLogout, mountPageShell, qs, badge, fmtDateTime, ho
 import { leavePrintDocumentHtml } from "./leave-print-template.js";
 import { findSpecialClosure, findTyphoonDay } from "./work-schedule.js";
 import { datePart, fullDayRangeValues } from "./leave-range.js";
-import { mountSheepSeason } from "./sheep-season.js";
 
 mountPageShell("請假申請", "建立請假單並追蹤審核狀態");
 const profile = await requireAuth();
@@ -25,7 +24,7 @@ const proxyCandidates = await loadProxyCandidates().catch((error) => {
 
 qs("#pageContent").innerHTML = `
   <div class="row g-3">
-    <div class="col-lg-5" data-sheep-space="request">
+    <div class="col-lg-5">
       <form class="panel p-3" id="leaveForm">
         <h2 class="h5 mb-3">新增請假單</h2>
         <div class="mb-3">
@@ -63,7 +62,7 @@ qs("#pageContent").innerHTML = `
         <button class="btn btn-primary w-100">送出申請</button>
       </form>
     </div>
-    <div class="col-lg-7" data-sheep-space="request">
+    <div class="col-lg-7">
       <div class="panel p-3">
         <h2 class="h5 mb-3">我的請假紀錄</h2>
         <div class="table-responsive"><table class="table align-middle mb-0">
@@ -426,4 +425,3 @@ qs("#leaveStartDate").addEventListener("change", () => {
 qs("#leaveEndDate").addEventListener("change", updateLeaveHoursPreview);
 syncLeaveInputMode();
 await render();
-mountSheepSeason();
