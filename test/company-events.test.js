@@ -55,9 +55,14 @@ test("團隊行事曆回傳並顯示公司活動", () => {
   assert.match(calendarSource, /openCompanyEventDetail/);
 });
 
+test("行事曆頁首保留五個常駐圖例與按需顯示的颱風假", () => {
+  const heading = calendarSource.slice(calendarSource.indexOf('class="calendar-month-heading'), calendarSource.indexOf('class="calendar-month-controls'));
+  assert.deepEqual(Array.from(heading.matchAll(/<span[^>]*>([^<]+)<\/span>/g), (match) => match[1]),
+    ["已核准請假", "公司活動", "公司盤點", "教育訓練", "會議"]);
+  assert.match(heading, /id="calendarTyphoonLegend" hidden/);
+});
+
 test("公司活動與請假使用不同顏色", () => {
-  assert.match(calendarSource, /calendar-legend-leave">已核准請假/);
-  assert.match(calendarSource, /calendar-legend-company">公司活動/);
   assert.match(calendarSource, /calendar-company-event-inventory/);
   assert.match(calendarSource, /calendar-company-event-training/);
   assert.match(calendarSource, /calendar-company-event-meeting/);
@@ -66,7 +71,8 @@ test("公司活動與請假使用不同顏色", () => {
   assert.match(styles, /\.calendar-legend-inventory[\s\S]*?background:\s*#f3e8ff/);
   assert.match(styles, /\.calendar-legend-training[\s\S]*?background:\s*#dcfce7/);
   assert.match(styles, /\.calendar-legend-meeting[\s\S]*?background:\s*#cffafe/);
-  assert.match(styles, /\.calendar-legend-holiday[\s\S]*?background:\s*#ffe4e6/);
+  assert.match(styles, /\.calendar-event\.calendar-company-event-holiday,\s*\.calendar-list-event\.calendar-company-event-holiday\s*\{[^}]*background:\s*#ffe4e6/);
+  assert.match(calendarSource, /holiday_notice: "假日公告"/);
 });
 
 test("行事曆活動卡片只顯示活動名稱，類型由色系區分", () => {
@@ -78,7 +84,8 @@ test("行事曆活動卡片只顯示活動名稱，類型由色系區分", () =>
 test("行事曆以不同色系標示休假日與補班日", () => {
   assert.match(functionsSource, /workCalendar:/);
   assert.match(functionsSource, /days: calendarDays/);
-  assert.match(calendarSource, /calendar-legend-rest-day">休假日・不用上班/);
+  assert.match(calendarSource, /calendar-day-status-rest/);
+  assert.match(calendarSource, /calendar-day-status-makeup/);
   assert.match(calendarSource, /date\.getDay\(\) === 0 \|\| date\.getDay\(\) === 6/);
   assert.match(calendarSource, /configured\?\.name \|\| \(isWeekend \? "週末" : "休假日"\)/);
   assert.match(calendarSource, /isWeekendRest: isWeekend && !isConfiguredRestDay/);
@@ -105,5 +112,5 @@ test("行事曆使用同一個新版資源版本避免瀏覽器沿用舊配色",
   const scriptVersion = calendarHtml.match(/calendar\.js\?v=([^"']+)/)?.[1];
   assert.ok(styleVersion);
   assert.equal(scriptVersion, styleVersion);
-  assert.equal(styleVersion, "20261215-2");
+  assert.equal(styleVersion, "20261231-1");
 });

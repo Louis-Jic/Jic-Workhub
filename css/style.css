@@ -1309,8 +1309,7 @@ body {
 }
 
 .calendar-event.calendar-company-event-holiday,
-.calendar-list-event.calendar-company-event-holiday,
-.calendar-legend-holiday {
+.calendar-list-event.calendar-company-event-holiday {
   border-color: #f43f5e;
   background: #ffe4e6;
   color: #9f1239;
@@ -1340,18 +1339,6 @@ body {
   border-color: #2563eb;
   background: #dbeafe;
   color: #1e3a8a;
-}
-
-.calendar-legend-rest-day {
-  border-color: #e11d48;
-  background: #ffe4e6;
-  color: #9f1239;
-}
-
-.calendar-legend-makeup-day {
-  border-color: #16a34a;
-  background: #dcfce7;
-  color: #166534;
 }
 
 .calendar-event-person {

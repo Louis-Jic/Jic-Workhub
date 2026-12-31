@@ -18,10 +18,7 @@ qs("#pageContent").innerHTML = `
         <span class="badge calendar-legend calendar-legend-inventory">公司盤點</span>
         <span class="badge calendar-legend calendar-legend-training">教育訓練</span>
         <span class="badge calendar-legend calendar-legend-meeting">會議</span>
-        <span class="badge calendar-legend calendar-legend-holiday">假日公告</span>
-        <span class="badge calendar-legend calendar-legend-rest-day">休假日・不用上班</span>
         <span class="badge calendar-legend calendar-legend-typhoon-day" id="calendarTyphoonLegend" hidden></span>
-        <span class="badge calendar-legend calendar-legend-makeup-day">補班日</span>
       </div>
       <div class="calendar-month-controls d-flex align-items-center gap-2 flex-wrap">
         <button class="btn btn-outline-secondary btn-sm" id="prevMonthBtn" type="button">上個月</button>
