@@ -892,7 +892,7 @@ async function renderAttendanceReport() {
   const now = new Date();
   const today = todayKey(now);
   const years = buildAttendanceYears(allAttendanceRows, now.getFullYear());
-  const todayMissingUsers = buildTodayMissingClockInUsers(users, allAttendanceRows, settings, today);
+  const todayMissingUsers = buildTodayMissingClockInUsers(users, allAttendanceRows, settings, today, allLeaveRows, now);
 
   content.innerHTML = `
     <div class="panel p-3 mb-3">
@@ -1033,35 +1033,88 @@ async function renderAttendanceReport() {
     openCompanyAttendancePrintView(users, allAttendanceRows, approvedLeaveRows, settings, selectedAttendancePeriod(), true);
   });
   if (adminProfile.role === "admin") bindAttendanceDeleteForm();
+  qs("#refreshTodayMissing")?.addEventListener("click", async (event) => {
+    const button = event.currentTarget;
+    button.disabled = true;
+    try {
+      await refreshAttendancePage();
+    } catch (error) {
+      showToast(`無法更新出勤名單，請稍後再試。${error.message}`, "warning");
+    } finally {
+      button.disabled = false;
+    }
+  });
   bindAttendanceViewPersistence();
   restoreAttendanceViewState(users, renderCurrentSelection);
 }
 
-function buildTodayMissingClockInUsers(users, attendanceRows, settings, today) {
-  if (isCompanyRestDay(today, settings)) return { missingUsers: [], regionReviewUsers: [] };
+function buildTodayMissingClockInUsers(users, attendanceRows, settings, today, leaveRows = [], now = new Date()) {
+  const result = { missingUsers: [], pendingLeaveUsers: [], regionReviewUsers: [], asOf: now };
+  if (isCompanyRestDay(today, settings)) return result;
   const checkedInUserIds = new Set(
     attendanceRows
       .filter((row) => (row.date || dateKeyFromTimestamp(row.timestamp)) === today && row.type === "checkIn")
       .map((row) => row.userId)
       .filter(Boolean)
   );
-  const shifts = normalizeWorkShifts(settings);
-  const requiredUsers = users
-    .filter((user) => user.isActive !== false && user.attendanceRequired !== false && !isBeforeStartDate(today, user.startDate))
-    .map((user) => {
-      const shift = shifts.find((item) => item.id === user.defaultShiftId) || shifts[0] || {};
-      return { ...user, shiftName: shift.name || "未設定班別", workStart: shift.workStart || "-",
-        typhoonStatus: attendanceTyphoonStatus(today, user, settings) };
-    })
-    .sort((a, b) => String(a.department || "").localeCompare(String(b.department || ""), "zh-Hant")
-      || String(a.name || a.email || "").localeCompare(String(b.name || b.email || ""), "zh-Hant"));
-  return {
-    missingUsers: requiredUsers.filter((user) => !user.typhoonStatus && !checkedInUserIds.has(user.id)),
-    regionReviewUsers: requiredUsers.filter((user) => user.typhoonStatus === "regionReview")
+  const leaveByUser = new Map();
+  const dayStart = timeToDate(today, "00:00");
+  const dayEnd = timeToDate(today, "24:00");
+  for (const leave of leaveRows) {
+    if (!leave.userId || !["pending", "approved"].includes(leave.status)) continue;
+    const start = timestampToDate(leave.startTime);
+    const end = timestampToDate(leave.endTime);
+    if (!start || !end || !(start < end && start < dayEnd && end > dayStart)) continue;
+    if (!leaveByUser.has(leave.userId)) leaveByUser.set(leave.userId, []);
+    leaveByUser.get(leave.userId).push({ start, end, pending: leave.status === "pending" });
+  }
+  const lunch = {
+    start: timeToDate(today, settings.lunchStart || "12:00"),
+    end: timeToDate(today, settings.lunchEnd || "13:00")
   };
+  const graceMs = Math.max(0, Number(settings.lateGraceMinutes) || 0) * 60000;
+  const shifts = normalizeWorkShifts(settings);
+  for (const user of users) {
+    if (user.isActive === false || user.attendanceRequired === false || isBeforeStartDate(today, user.startDate)
+      || checkedInUserIds.has(user.id)) continue;
+    const typhoonStatus = attendanceTyphoonStatus(today, user, settings);
+    if (typhoonStatus === "typhoon") continue;
+    const shift = shifts.find((item) => item.id === user.defaultShiftId) || shifts[0];
+    const workStart = timeToDate(today, shift.workStart || settings.workStart || "09:00");
+    const workEnd = timeToDate(today, effectiveWorkEndTime(today, shift, settings));
+    const breaks = [...(leaveByUser.get(user.id) || []), lunch].sort((a, b) => a.start - b.start);
+    const approvedDue = firstAttendanceDue(workStart, breaks, false);
+    if (approvedDue >= workEnd || now.getTime() < approvedDue.getTime() + graceMs) continue;
+    const dueAt = firstAttendanceDue(workStart, breaks, true);
+    const entry = { ...user, shiftName: shift.name || "未設定班別", dueAt };
+    if (typhoonStatus === "regionReview") {
+      result.regionReviewUsers.push(entry);
+    } else if (dueAt >= workEnd || now.getTime() < dueAt.getTime() + graceMs) {
+      result.pendingLeaveUsers.push({ ...entry, fullDay: dueAt >= workEnd });
+    } else {
+      result.missingUsers.push({ ...entry, afterLeave: dueAt > workStart });
+    }
+  }
+  const byDueTime = (a, b) => a.dueAt - b.dueAt
+    || String(a.department || "").localeCompare(String(b.department || ""), "zh-Hant")
+    || String(a.name || a.email || "").localeCompare(String(b.name || b.email || ""), "zh-Hant");
+  result.missingUsers.sort(byDueTime);
+  result.pendingLeaveUsers.sort(byDueTime);
+  return result;
 }
 
-function todayMissingAttendanceHtml({ missingUsers, regionReviewUsers }, today, settings) {
+function firstAttendanceDue(workStart, breaks, includePending) {
+  // 只順延連續涵蓋上班時間的假段和午休，保留兩段假之間的出勤義務。
+  let due = workStart;
+  for (const { start, end, pending } of breaks) {
+    if (start > due) break;
+    if (pending && !includePending) continue;
+    if (end > due) due = end;
+  }
+  return due;
+}
+
+function todayMissingAttendanceHtml({ missingUsers, pendingLeaveUsers, regionReviewUsers, asOf }, today, settings) {
   if (isCompanyRestDay(today, settings)) {
     return `
       <div class="panel p-3 mb-3">
@@ -1077,28 +1130,47 @@ function todayMissingAttendanceHtml({ missingUsers, regionReviewUsers }, today, 
   return `
     <div class="panel p-3 mb-3">
       <details id="attendanceTodayMissingDetails">
-        <summary class="d-flex justify-content-between align-items-center" style="cursor:pointer">
+        <summary class="d-flex justify-content-between align-items-center flex-wrap gap-2" style="cursor:pointer">
           <div>
             <h2 class="h5 mb-1">今日尚未打卡人員</h2>
-            <div class="small muted">${today}，供人事主管關切未簽到原因</div>
+            <div class="small muted">${today} · 截至 ${fmtTime(asOf)}，已依班別、請假時段及午休調整應到時間。</div>
           </div>
-          <span class="badge ${missingUsers.length || regionReviewUsers.length ? "text-bg-warning" : "text-bg-success"}">${missingUsers.length} 人未簽到${regionReviewUsers.length ? ` · ${regionReviewUsers.length} 人待確認地區` : ""} · 展開</span>
+          <span class="d-flex align-items-center flex-wrap gap-2">
+            <span class="badge ${missingUsers.length ? "text-bg-warning" : "text-bg-success"}">優先聯絡 ${missingUsers.length} 人</span>
+            ${pendingLeaveUsers.length ? `<span class="badge text-bg-secondary">請假待審 ${pendingLeaveUsers.length} 人</span>` : ""}
+            ${regionReviewUsers.length ? `<span class="badge text-bg-secondary">地區待確認 ${regionReviewUsers.length} 人</span>` : ""}
+            <span class="small text-primary">查看名單</span>
+          </span>
         </summary>
-        <div class="table-responsive mt-3"><table class="table align-middle mb-0">
-          <thead><tr><th>姓名</th><th>Email</th><th>部門</th><th>角色</th><th>班別</th><th>上班時間</th></tr></thead>
-          <tbody>${missingUsers.length ? missingUsers.map((user) => `<tr>
-            <td>${escapeHtml(user.name || "-")}</td>
-            <td>${escapeHtml(user.email || "-")}</td>
-            <td>${escapeHtml(user.department || "未分部門")}</td>
-            <td>${roleLabels[user.role] || user.role || "-"}</td>
-            <td>${user.shiftName}</td>
-            <td>${user.workStart}</td>
-          </tr>`).join("") : `<tr><td colspan="6" class="muted">今天沒有尚未打卡人員</td></tr>`}</tbody>
-        </table></div>
+        <div class="d-flex align-items-center justify-content-between gap-2 mt-3">
+          <h3 class="h6 mb-0">優先聯絡</h3>
+          <button id="refreshTodayMissing" class="btn btn-sm btn-outline-secondary" type="button">更新名單</button>
+        </div>
+        ${missingUsers.length ? todayContactTable(missingUsers) : `<p class="muted mt-2 mb-0">目前沒有人需要優先聯絡。</p>`}
+        ${pendingLeaveUsers.length ? `<section class="mt-3 border-top pt-3">
+          <h3 class="h6 mb-1">請假待審</h3>
+          <div class="small muted">以下人員已送出假單，不計入優先聯絡人數。<a href="leave.html">前往請假審核</a></div>
+          ${todayContactTable(pendingLeaveUsers, true)}
+        </section>` : ""}
         ${regionReviewUsers.length ? `<div class="mt-3"><h3 class="h6">地區未設定，需個別確認</h3>
           <ul class="mb-0">${regionReviewUsers.map((user) => `<li>${escapeHtml(user.name || user.email || "未命名")} · ${escapeHtml(user.department || "未分部門")}</li>`).join("")}</ul></div>` : ""}
       </details>
     </div>`;
+}
+
+function todayContactTable(users, pending = false) {
+  return `<div class="table-responsive mt-2"><table class="table align-middle text-nowrap mb-0">
+    <thead><tr><th>姓名</th><th>部門</th>${pending ? "" : "<th>狀況</th>"}<th>${pending ? "預計到班" : "應到時間"}</th><th>班別</th><th>角色</th><th>Email</th></tr></thead>
+    <tbody>${users.map((user) => `<tr>
+      <td>${escapeHtml(user.name || "-")}</td>
+      <td>${escapeHtml(user.department || "未分部門")}</td>
+      ${pending ? "" : `<td><span class="badge ${user.afterLeave ? "text-bg-info" : "text-bg-warning"}">${user.afterLeave ? "假後未簽到" : "應到時未請假"}</span></td>`}
+      <td>${pending && user.fullDay ? "全天請假" : fmtTime(user.dueAt)}</td>
+      <td>${escapeHtml(user.shiftName)}</td>
+      <td>${escapeHtml(roleLabels[user.role] || user.role || "-")}</td>
+      <td>${user.email ? `<a href="mailto:${encodeURIComponent(user.email).replace("%40", "@")}">${escapeHtml(user.email)}</a>` : "-"}</td>
+    </tr>`).join("")}</tbody>
+  </table></div>`;
 }
 
 function isCompanyRestDay(dateKey, settings) {

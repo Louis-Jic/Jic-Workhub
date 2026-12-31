@@ -28,6 +28,6 @@ test("未打卡審核更新後保留篩選與案件展開狀態", () => {
   assert.doesNotMatch(reviewHandlers, /location\.reload\(\)/);
 });
 
-test("出勤頁載入新版狀態保存程式", () => {
-  assert.match(attendanceHtml, /admin\.js\?v=20261215-4/);
+test("出勤頁載入支援請假判斷的報表程式", () => {
+  assert.match(attendanceHtml, /admin\.js\?v=20261231-1/);
 });

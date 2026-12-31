@@ -35,7 +35,8 @@ const report = vm.runInNewContext(
     + `\n({ buildAttendanceSummaryRows, buildMonthlyAttendanceStats, monthlyStatsHtml,
       buildAttendancePrintRows, attendanceRecordStatusForReport, summaryStatusText,
       summaryStatusBadge, manualPunchActionHtml, downloadAttendanceCsv,
-      companyAttendanceWorkbookXml, createManualAttendanceRecord, buildTodayMissingClockInUsers })`,
+      companyAttendanceWorkbookXml, createManualAttendanceRecord, buildTodayMissingClockInUsers,
+      todayMissingAttendanceHtml })`,
   {
     analyzeAttendanceSequence,
     Date,
@@ -51,6 +52,7 @@ const report = vm.runInNewContext(
     isBeforeStartDate,
     spreadsheetSafeText,
     todayKey: () => date,
+    roleLabels: { employee: "員工" },
     leaveTypeLabel: (type) => type,
     adminProfile: { role: "admin" },
     validManualAttendanceInput,
@@ -96,11 +98,108 @@ test("今日未打卡名單包含今天到職的人員，排除未來才到職�
   const firstDay = { ...user, id: "first-day", startDate: date };
   const future = { ...user, id: "future", startDate: "2026-11-20" };
   const lateDate = { ...user, id: "malformed", startDate: "2026-02-31" };
-  const result = report.buildTodayMissingClockInUsers([firstDay, future, lateDate], [], settings, date);
+  const result = report.buildTodayMissingClockInUsers([firstDay, future, lateDate], [], settings, date, [], at("10:00"));
   assert.deepEqual(Array.from(result.missingUsers, (employee) => employee.id), [firstDay.id, lateDate.id]);
   assert.equal(normalizeStartDate("2028-02-29"), "2028-02-29");
   assert.equal(normalizeStartDate("2027-02-29"), "");
   assert.equal(normalizeStartDate("2026-11-18T00:00:00Z"), "");
+});
+
+test("今日未簽到人數與名單排除整天假、跨日假和已簽到者，保留遭駁回或已無效的申請人", () => {
+  const people = ["整天假", "跨日假", "已簽到", "已駁回", "已無效", "未請假"].map((name) => (
+    { ...user, id: name, name, role: "employee" }
+  ));
+  const full = { status: "approved", startTime: at("09:00"), endTime: at("18:00") };
+  const leaves = [
+    { ...full, userId: "整天假" },
+    { ...full, userId: "跨日假", startTime: { toDate: () => at("13:00", "2026-11-18") },
+      endTime: { toDate: () => at("12:00", "2026-11-20") } },
+    { ...full, userId: "已駁回", status: "rejected" },
+    { ...full, userId: "已無效", status: "voided" },
+    { ...full, userId: "未請假", startTime: at("09:00", "2026-11-18"), endTime: at("00:00") }
+  ];
+  const punches = [{ ...punch("checkIn", "08:50"), userId: "已簽到" }];
+  const result = report.buildTodayMissingClockInUsers(people, punches, settings, date, leaves, at("15:00"));
+  assert.deepEqual(Array.from(result.missingUsers, (person) => person.id).sort(), ["已駁回", "已無效", "未請假"].sort());
+  const html = report.todayMissingAttendanceHtml(result, date, settings);
+  assert.match(html, /優先聯絡 3 人/);
+  assert.doesNotMatch(html, /<td>(整天假|跨日假|已簽到)<\/td>/);
+  assert.equal(html.match(/<tr>\s*<td>/g)?.length, 3);
+});
+
+test("上午待審假接午休，應到時間順延至下午並套用寬限，下午假不抵免上午未簽到", () => {
+  const shiftSettings = { ...settings, lateGraceMinutes: 5 };
+  const morning = { userId: user.id, status: "pending", startTime: at("09:00"), endTime: at("12:00") };
+  const afternoon = { userId: user.id, status: "approved", startTime: at("13:00"), endTime: at("18:00") };
+  const missingAt = (time, leaves) =>
+    report.buildTodayMissingClockInUsers([user], [], shiftSettings, date, leaves, at(time)).missingUsers;
+  assert.equal(missingAt("08:59", []).length, 0);
+  assert.equal(missingAt("10:00", [morning]).length, 0);
+  assert.equal(missingAt("12:30", [morning]).length, 0);
+  assert.equal(missingAt("13:04", [morning]).length, 0);
+  assert.equal(missingAt("13:05", [morning])[0].dueAt.getTime(), at("13:00").getTime());
+  assert.equal(missingAt("15:00", [afternoon])[0].dueAt.getTime(), at("09:00").getTime());
+  assert.equal(missingAt("19:00", [afternoon, morning]).length, 0);
+});
+
+test("未請假與假後未簽到依應到時間排序，待審名單獨立計算且不顯示請假原因", () => {
+  const people = ["假後", "待審", "未到", "已核准", "部分待審"].map((name) => ({
+    ...user, id: name, name, role: "employee", email: "test@example.com"
+  }));
+  const range = (userId, status, start, end) => ({
+    userId, status, startTime: at(start), endTime: at(end), reason: "不公開的原因"
+  });
+  const leaves = [
+    range("假後", "approved", "09:00", "12:00"),
+    range("待審", "pending", "09:00", "18:00"),
+    range("未到", "pending", "13:00", "18:00"),
+    range("已核准", "approved", "09:00", "18:00"),
+    range("已核准", "pending", "09:00", "18:00"),
+    range("部分待審", "approved", "09:00", "12:00"),
+    range("部分待審", "pending", "13:00", "16:00")
+  ];
+  const atTime = (time) => report.buildTodayMissingClockInUsers(people, [], settings, date, leaves, at(time));
+  const result = atTime("14:30");
+  assert.deepEqual(Array.from(result.missingUsers, (p) => [p.id, p.afterLeave]), [["未到", false], ["假後", true]]);
+  assert.deepEqual(Array.from(result.pendingLeaveUsers, (p) => p.id), ["部分待審", "待審"]);
+  assert.deepEqual(Array.from(atTime("10:00").pendingLeaveUsers, (p) => p.id), ["待審"]);
+  assert.deepEqual(Array.from(atTime("16:01").missingUsers, (p) => p.id), ["未到", "假後", "部分待審"]);
+  const html = report.todayMissingAttendanceHtml(result, date, settings);
+  assert.match(html, /優先聯絡 2 人/);
+  assert.match(html, /請假待審 2 人/);
+  assert.match(html, /應到時未請假/);
+  assert.match(html, /假後未簽到/);
+  assert.match(html, /全天請假/);
+  assert.match(html, /mailto:test@example.com/);
+  assert.doesNotMatch(html, /不公開的原因|<td>已核准<\/td>/);
+});
+
+test("依個人班別合併相連或重疊的假單，保留未請假的缺口並忽略無效起訖", () => {
+  const early = { ...user, id: "early", defaultShiftId: "early" };
+  const shifts = { ...settings, workShifts: [...settings.workShifts,
+    { id: "early", name: "早班", workStart: "08:00", workEnd: "17:00" }] };
+  const range = (start, end) => ({ userId: early.id, status: "approved", startTime: at(start), endTime: at(end) });
+  const leaves = [
+    range("10:00", "11:00"), range("08:00", "09:30"), range("09:00", "10:00"),
+    range("11:30", "17:00"), range("11:00", "10:00"), { ...range("08:00", "17:00"), startTime: null }
+  ];
+  const result = report.buildTodayMissingClockInUsers([early, user], [], shifts, date, leaves, at("14:00"));
+  const due = Object.fromEntries(result.missingUsers.map((person) => [person.id, person.dueAt.getTime()]));
+  assert.deepEqual(due, { early: at("11:00").getTime(), [user.id]: at("09:00").getTime() });
+});
+
+test("已簽到或請整天假的員工不列入颱風日待確認地區，無人缺勤時顯示零人", () => {
+  const regional = { ...settings, typhoonDays: [{ date, regions: ["north"] }] };
+  const signed = { ...user, id: "signed" };
+  const result = report.buildTodayMissingClockInUsers([user, signed],
+    [{ ...punch("checkIn", "08:55"), userId: signed.id }], regional, date,
+    [{ userId: user.id, status: "approved", startTime: at("09:00"), endTime: at("18:00") }], at("19:00"));
+  assert.equal(result.missingUsers.length, 0);
+  assert.equal(result.regionReviewUsers.length, 0);
+  const html = report.todayMissingAttendanceHtml(result, date, regional);
+  assert.match(html, /優先聯絡 0 人/);
+  assert.match(html, /目前沒有人需要優先聯絡/);
+  assert.doesNotMatch(html, /地區待確認/);
 });
 
 test("出勤月報與匯出保留颱風日的實際打卡，應出勤與核准請假認列皆為零", () => {
@@ -133,7 +232,7 @@ test("颱風日受影響員工不列為未簽到，缺少地區則列為個別�
   const central = { ...user, id: "central", workRegion: "central" };
   const regionalSettings = { ...settings, typhoonDays: [{ date, regions: ["north"] }] };
   const period = { year: 2026, month: 11 };
-  const { missingUsers, regionReviewUsers } = report.buildTodayMissingClockInUsers([north, central, user], [], regionalSettings, date);
+  const { missingUsers, regionReviewUsers } = report.buildTodayMissingClockInUsers([north, central, user], [], regionalSettings, date, [], at("10:00"));
   assert.deepEqual([...missingUsers.map((employee) => employee.id)], ["central"]);
   assert.deepEqual([...regionReviewUsers.map((employee) => employee.id)], [user.id]);
   const getRow = (employee) => report.buildAttendanceSummaryRows([], employee, regionalSettings, [leave], period)
