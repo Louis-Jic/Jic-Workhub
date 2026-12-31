@@ -55,13 +55,16 @@ export function leavePrintFormHtml(row, options = {}) {
   const requestId = row.id || options.requestId || "-";
   const userName = row.userName || options.fallbackName || "";
   const department = row.department || options.fallbackDepartment || "";
+  const batch = row.status === "approved" && options.batch;
+  // 整批列印時將較長的事由移到寬欄，保留全文及簽章空間。
+  const reasonInNote = batch && String(row.reason || "").length > 8;
 
   return `<div class="leave-print-sheet">
     ${row.status === "voided" ? `<div class="void-banner">已無效<small>原因：${escapeHtml(row.voidReason || "未填寫")}</small></div>` : ""}
     <div class="form-copy">
       <div class="company">竣貿國際股份有限公司</div>
       <div class="title"><span>請</span><span>假</span><span>單</span></div>
-      <div class="document-id">單號：${escapeHtml(requestId)}</div>
+      <div class="document-id">${batch ? `<span class="batch-meta">序號 ${escapeHtml(batch.employeeNumber ?? "未編號")}　已核准</span>` : ""}單號：${escapeHtml(requestId)}</div>
       <table aria-label="請假單內容">
         <colgroup>
           <col style="width: 12%;"><col style="width: 13%;"><col style="width: 12%;"><col style="width: 13%;">
@@ -85,7 +88,7 @@ export function leavePrintFormHtml(row, options = {}) {
           <td class="label">姓名</td>
           <td class="center">${escapeHtml(userName)}</td>
           <td class="label">事由</td>
-          <td class="center">${escapeHtml(row.reason || "")}</td>
+          <td class="center">${reasonInNote ? "詳見備註" : escapeHtml(row.reason || "")}</td>
           <td colspan="3" class="period-cell">${periodLine("至", end)}</td>
         </tr>
         <tr>
@@ -98,7 +101,7 @@ export function leavePrintFormHtml(row, options = {}) {
         </tr>
         <tr>
           <td class="label" colspan="2">備註</td>
-          <td colspan="6" class="note">職務代理人：${escapeHtml(row.proxyUserName || "")}${row.status === "voided" ? `<br>本假單已無效：${escapeHtml(row.voidReason || "未填寫")}` : ""}</td>
+          <td colspan="6" class="note">職務代理人：${escapeHtml(row.proxyUserName || "")}${reasonInNote ? `<br>事由：${escapeHtml(row.reason)}` : ""}${row.status === "voided" ? `<br>本假單已無效：${escapeHtml(row.voidReason || "未填寫")}` : ""}</td>
         </tr>
       </table>
     </div>

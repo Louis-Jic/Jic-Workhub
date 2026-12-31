@@ -1,5 +1,7 @@
 import {
   collection,
+  doc,
+  getDoc,
   getDocs,
   getDocsFromServer,
   query,
@@ -37,6 +39,7 @@ import { createEmployeeImportDialog } from "./employee-import-dialog.js";
 import { employeeExportCsv, spreadsheetSafeText } from "./employee-transfer-csv.js";
 import { WORK_REGION_LABELS, normalizeWorkRegion, workRegionLabel } from "./work-regions.js";
 import { isBeforeStartDate, normalizeStartDate } from "./employment.js";
+import { openMonthlyLeavePrint } from "./monthly-leave-print.js";
 
 const mode = document.body.dataset.adminMode;
 const titleMap = {
@@ -2487,7 +2490,7 @@ async function renderRequests(collectionName) {
       ${requestSummaryCard("已無效", statusCounts.voided || 0, "voided")}
     </div>
     <div class="panel p-3 request-review-panel">
-      <div class="request-toolbar mb-3">
+      <div class="request-toolbar mb-3 ${isLeave ? "leave-review-toolbar" : ""}">
         <div>
           <h2 class="h5 mb-1">${isLeave ? "請假申請紀錄" : "加班申請紀錄"}</h2>
           <div class="muted small">待審案件優先排列，方便快速處理</div>
@@ -2508,6 +2511,10 @@ async function renderRequests(collectionName) {
           </select>
           <label class="visually-hidden" for="requestSearchInput">搜尋申請</label>
           <input class="form-control form-control-sm" id="requestSearchInput" type="search" placeholder="搜尋單號、姓名、部門或原因">
+          ${isLeave ? `<button type="button" class="btn btn-sm btn-outline-primary text-nowrap" id="printMonthlyLeave" title="依員工序號列印整月已核准假單，未選月份時使用本月">
+            <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" class="me-1 align-text-bottom">
+              <path d="M6 9V3h12v6M6 18H3V9h18v9h-3M6 14h12v7H6zM17 11.5h2"/>
+            </svg>列印當月假單</button>` : ""}
         </div>
       </div>
       <div class="request-sortbar mb-3" aria-label="案件排序方式">
@@ -2634,6 +2641,8 @@ async function renderRequests(collectionName) {
 
   bindRequestFilters();
 
+  if (isLeave) bindMonthlyLeavePrint(requests, usersById, workSettings);
+
   content.querySelectorAll("[data-approve]").forEach((button) => {
     button.addEventListener("click", () => reviewRequest(collectionName, button.closest("tr"), "approved"));
   });
@@ -2677,6 +2686,32 @@ async function renderRequests(collectionName) {
     });
   }
   if (!isLeave && adminProfile.role === "admin") bindVoidOvertimeActions(requests);
+}
+
+function bindMonthlyLeavePrint(requests, usersById, workSettings) {
+  qs("#printMonthlyLeave").addEventListener("click", () => {
+    const selected = qs("#requestMonthFilter").value;
+    const month = selected === "all" ? todayKey().slice(0, 7) : selected;
+    // 直接沿用審核權限篩選後的資料。月份與審核清單同樣以請假開始日為準。
+    const monthly = requests.filter((row) =>
+      row.status === "approved" && dateKeyFromTimestamp(row.startTime).slice(0, 7) === month
+    );
+    if (!monthly.length) {
+      showToast(`${requestMonthLabel(month)}沒有已核准的假單。`, "info");
+      return;
+    }
+    openMonthlyLeavePrint({
+      monthLabel: requestMonthLabel(month),
+      requests: monthly,
+      usersById,
+      viewer: adminProfile,
+      standardHours: workSettings.standardHours,
+      loadApprover: async (uid) => {
+        const snap = await getDoc(doc(db, "users", uid));
+        return snap.exists() ? { id: snap.id, name: snap.data().name } : null;
+      }
+    }).catch((error) => showToast(error.message || "無法開啟假單列印預覽。", "danger"));
+  });
 }
 
 function requestStatusRank(status) {

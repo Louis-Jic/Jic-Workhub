@@ -58,6 +58,14 @@
   gap: 8px;
 }
 
+.leave-review-toolbar {
+  flex-wrap: wrap;
+}
+
+.leave-review-toolbar .request-filter-controls {
+  grid-template-columns: 118px 140px minmax(180px, 290px) auto;
+}
+
 .request-sortbar {
   display: flex;
   align-items: center;
@@ -162,11 +170,13 @@
     flex-direction: column;
   }
 
-  .request-filter-controls {
+  .request-filter-controls,
+  .leave-review-toolbar .request-filter-controls {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
-  .request-filter-controls #requestSearchInput {
+  .request-filter-controls #requestSearchInput,
+  .request-filter-controls #printMonthlyLeave {
     grid-column: 1 / -1;
   }
 
@@ -245,7 +255,8 @@
 
 @media (max-width: 520px) {
   .request-summary-grid,
-  .request-filter-controls {
+  .request-filter-controls,
+  .leave-review-toolbar .request-filter-controls {
     grid-template-columns: 1fr;
   }
 

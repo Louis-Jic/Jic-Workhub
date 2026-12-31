@@ -1,0 +1,142 @@
+import { leaveApproverName, leavePrintFormHtml, leavePrintStyles } from "./leave-print-template.js";
+
+function userFor(usersById, id) {
+  return id && Object.hasOwn(usersById, id) ? usersById[id] : null;
+}
+
+export function orderedLeaveEntries(requests, usersById) {
+  return requests.map((row) => {
+    const user = userFor(usersById, row.userId);
+    const number = user?.employeeNumber;
+    const start = row.startTime?.toDate?.() ?? new Date(row.startTime);
+    return {
+      row,
+      user,
+      employeeNumber: Number.isSafeInteger(number) && number >= 0 ? number : null,
+      group: String(row.userId || [row.department, row.userName].join("/")),
+      start: start.getTime()
+    };
+  }).sort((a, b) =>
+    (a.employeeNumber ?? Infinity) - (b.employeeNumber ?? Infinity)
+    || a.group.localeCompare(b.group, "zh-Hant")
+    || a.start - b.start
+    || String(a.row.id).localeCompare(String(b.row.id))
+  );
+}
+
+// 舊單可能只存核准人帳號。沿用單張列印的比對規則，每個缺少姓名的帳號最多補讀一次。
+export async function monthlyApprovers(requests, usersById, viewer, loadApprover) {
+  const ids = new Set(requests
+    .filter((row) => row.status === "approved" && !leaveApproverName(row))
+    .map((row) => row.approvedBy)
+    .filter((id) => typeof id === "string" && id && !id.includes("/")));
+  const approvers = new Map();
+  await Promise.all(Array.from(ids, async (id) => {
+    const known = id === viewer.id ? viewer : userFor(usersById, id);
+    try {
+      approvers.set(id, known || await loadApprover(id));
+    } catch {
+      // 主管可能無權查閱跨部門核准人，這種情況保持簽章空白。
+      approvers.set(id, null);
+    }
+  }));
+  return approvers;
+}
+
+const previewHtml = `<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>整月假單列印預覽</title>
+  <style>
+    ${leavePrintStyles}
+    body { margin: 0; background: #edf1f6; color: #132b43; font: 15px "Microsoft JhengHei", sans-serif; }
+    header { position: sticky; top: 0; z-index: 1; background: white; border-bottom: 1px solid #d5dfe9; }
+    .controls { max-width: 210mm; margin: auto; display: flex; align-items: center; gap: 12px; padding: 14px; flex-wrap: wrap; }
+    h1 { font-size: 18px; margin: 0 0 4px; }
+    .heading { margin-right: auto; }
+    #count { font-size: 13px; color: #54687d; }
+    button { font: inherit; padding: 8px 12px; border-radius: 6px; border: 1px solid #0d6efd; cursor: pointer; color: white; background: #0d6efd; }
+    button:disabled { opacity: .5; cursor: default; }
+    .paper { width: 210mm; min-height: 297mm; margin: 18px auto; padding: 9mm 12mm; background: white; box-shadow: 0 3px 14px #132b431a; }
+    .leave-print-sheet { padding-top: 4mm; break-inside: avoid; }
+    .leave-print-sheet .form-copy { min-height: 0; padding: 0; }
+    .leave-print-sheet .document-id { display: flex; align-items: baseline; justify-content: space-between; gap: 4mm; font-size: 9pt; overflow-wrap: anywhere; }
+    .batch-meta { white-space: nowrap; font-size: 10pt; }
+    .leave-print-sheet .period-label { padding-inline: 1mm; font-size: 10.5pt; }
+    .leave-print-sheet.compact .company { margin-bottom: 1mm; }
+    .leave-print-sheet.compact .title { margin-bottom: 1mm; padding-bottom: .6mm; }
+    .leave-print-sheet.compact td:not(.note, .sign) { height: 9mm; padding-block: 1mm; }
+    .leave-print-sheet.compact .note { padding: 1.5mm 2mm; font-size: 8.5pt; line-height: 1.15; }
+    .paper .leave-print-sheet + .leave-print-sheet { border-top: 1px dashed #9fa8b2; padding-top: 13mm; }
+    .paper .leave-print-sheet:first-child { min-height: 139.5mm; }
+    @media screen { main { overflow-x: auto; } }
+    @media print {
+      header { display: none; }
+      body { background: white; }
+      .paper { width: auto; min-height: 0; padding: 0; margin: 0; box-shadow: none; }
+      .paper + .paper { break-before: page; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="controls">
+      <div class="heading"><h1></h1><div id="count" role="status">正在整理假單…</div></div>
+      <button type="button" disabled>列印／另存 PDF</button>
+    </div>
+  </header>
+  <main></main>
+</body></html>`;
+
+function paginate(host) {
+  // 先量測實際字型，僅縮排超出半頁的長單。仍放不下時保留全文並獨立成頁。
+  const forms = Array.from(host.children);
+  // A4 半頁 148.5 mm，第二張補上 9 mm 頁邊，底部保留頁邊與分頁誤差。
+  const maxHeight = (148.5 - 9 - 9 - 2) * 96 / 25.4;
+  const longForms = forms.filter((form) => form.getBoundingClientRect().height > maxHeight);
+  longForms.forEach((form) => form.classList.add("compact"));
+  const fits = forms.map((form) => form.getBoundingClientRect().height <= maxHeight);
+  const pages = host.ownerDocument.createDocumentFragment();
+  for (let i = 0; i < forms.length; i++) {
+    const page = host.ownerDocument.createElement("section");
+    page.className = "paper";
+    page.append(forms[i]);
+    if (fits[i] && fits[i + 1]) page.append(forms[++i]);
+    pages.append(page);
+  }
+  host.replaceChildren(pages);
+}
+
+export async function openMonthlyLeavePrint({ monthLabel, requests, usersById, viewer, standardHours, loadApprover }) {
+  if (!requests.length || requests.some((row) => row.status !== "approved")) {
+    throw new Error("整批列印僅限已核准的假單。");
+  }
+  const popup = window.open("", "_blank");
+  if (!popup) throw new Error("瀏覽器封鎖列印視窗，請允許彈出視窗後再試一次。");
+  popup.opener = null;
+  const doc = popup.document;
+  doc.open();
+  doc.write(previewHtml);
+  doc.close();
+  const host = doc.querySelector("main");
+  const count = doc.querySelector("#count");
+  const print = doc.querySelector("button");
+  doc.title = doc.querySelector("h1").textContent = `${monthLabel} 已核准假單`;
+  const entries = orderedLeaveEntries(requests, usersById);
+  const approvers = await monthlyApprovers(requests, usersById, viewer, loadApprover);
+  if (popup.closed) return;
+
+  host.innerHTML = entries.map(({ row, user, employeeNumber }) => leavePrintFormHtml(row, {
+    standardHours,
+    fallbackName: user?.name,
+    fallbackDepartment: user?.department,
+    approver: approvers.get(row.approvedBy),
+    batch: { employeeNumber }
+  })).join("");
+  paginate(host);
+  count.textContent = `${entries.length} 張假單 · ${host.childElementCount} 頁 A4 · 依序號、日期排列`;
+  print.addEventListener("click", () => popup.print());
+  print.disabled = false;
+}
