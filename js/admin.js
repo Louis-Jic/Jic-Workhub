@@ -510,7 +510,6 @@ async function renderEmployees({ fromServer = false } = {}) {
   const users = snap.docs
     .map((item) => ({ id: item.id, ...item.data() }))
     .sort((a, b) => String(a.name || "").localeCompare(String(b.name || ""), "zh-Hant"));
-  const usersById = Object.fromEntries(users.map((user) => [user.id, user]));
   const departments = buildDepartmentOptions(users);
   content.innerHTML = `
     <div class="panel p-3 mb-3">
@@ -528,7 +527,11 @@ async function renderEmployees({ fromServer = false } = {}) {
       <div class="collapse" id="createEmployeePanel">
         <form id="createEmployeeForm" class="row g-3">
           <p class="col-12 muted small mb-0">新帳號預設為一般員工。</p>
-          <div class="col-md-6">
+          <div class="col-4 col-md-2">
+            <label class="form-label" for="createEmployeeNumber">序號</label>
+            <input class="form-control" id="createEmployeeNumber" inputmode="numeric" pattern="[0-9]+" title="出勤表列印順序，從 0 開始，未填排最後">
+          </div>
+          <div class="col-8 col-md-4">
             <label class="form-label" for="createEmployeeName">姓名</label>
             <input class="form-control" id="createEmployeeName" autocomplete="name" required>
           </div>
@@ -619,44 +622,82 @@ async function renderEmployees({ fromServer = false } = {}) {
   const applyEmployeeFilters = bindEmployeeFilters(users.length);
 
   content.querySelectorAll("[data-save-user]").forEach((button) => {
-    button.addEventListener("click", async () => {
-      const tr = button.closest("[data-id]");
-      const startDateInput = tr.querySelector('[data-field="startDate"]');
-      if (!startDateInput.reportValidity()) return;
-      const payload = {};
-      tr.querySelectorAll("[data-field]").forEach((input) => {
-        const field = input.dataset.field;
-        if (input.type === "checkbox") payload[field] = input.checked;
-        else if (input.type === "number") payload[field] = Number(input.value || 0);
-        else if (field === "defaultShiftId" && input.value === "__attendance_exempt__") {
-          payload.defaultShiftId = input.dataset.fallbackShiftId;
-          payload.attendanceRequired = false;
-        } else if (field === "defaultShiftId") {
-          payload.defaultShiftId = input.value.trim();
-          payload.attendanceRequired = true;
-        }
-        else payload[field] = input.value.trim();
-      });
-      if (payload.workRegion === tr.dataset.workRegion) delete payload.workRegion;
-      if (payload.startDate === startDateInput.defaultValue) delete payload.startDate;
-      button.disabled = true;
-      try {
-        await callSecureFunction("updateEmployee", {
-          userId: tr.dataset.id,
-          ...payload
-        });
-        tr.dataset.workRegion = normalizeWorkRegion(payload.workRegion ?? tr.dataset.workRegion);
-        if (Object.hasOwn(payload, "startDate")) startDateInput.defaultValue = payload.startDate;
-        applyEmployeeFilters();
-        showToast("員工資料已更新", "success");
-      } catch (error) {
-        showToast(`更新失敗：${error.message}`, "danger");
-      } finally {
-        button.disabled = false;
-      }
-    });
+    bindEmployeeSave(button, applyEmployeeFilters);
   });
   collapseEmployeeDetailsOnMobile();
+}
+
+function parseEmployeeNumber(value) {
+  const text = value.trim();
+  if (!text) return null;
+  if (!/^[0-9]+$/.test(text) || !Number.isSafeInteger(Number(text))) {
+    throw new Error("序號請填 0 或正整數，不編號請留空。");
+  }
+  return Number(text);
+}
+
+function employeeCardValues(card) {
+  const values = {};
+  card.querySelectorAll("[data-field]").forEach((input) => {
+    const field = input.dataset.field;
+    if (field === "employeeNumber") return;
+    if (input.type === "checkbox") values[field] = input.checked;
+    else if (input.type === "number") values[field] = Number(input.value || 0);
+    else if (field === "defaultShiftId") {
+      values.attendanceRequired = input.value !== "__attendance_exempt__";
+      values.defaultShiftId = values.attendanceRequired ? input.value.trim() : input.dataset.fallbackShiftId;
+    } else values[field] = input.value.trim();
+  });
+  return values;
+}
+
+function bindEmployeeSave(button, applyEmployeeFilters) {
+  const tr = button.closest("[data-id]");
+  const startDateInput = tr.querySelector('[data-field="startDate"]');
+  const numberInput = tr.querySelector('[data-field="employeeNumber"]');
+  let saved = employeeCardValues(tr);
+  button.addEventListener("click", async () => {
+    if (!startDateInput.reportValidity() || !numberInput.reportValidity()) return;
+    button.disabled = true;
+    try {
+      const values = employeeCardValues(tr);
+      const enteredNumber = numberInput.value;
+      const employeeNumber = parseEmployeeNumber(enteredNumber);
+      const numberChanged = employeeNumber !== parseEmployeeNumber(numberInput.defaultValue);
+      const otherChanges = Object.keys(values).some((field) => values[field] !== saved[field]);
+      if (!numberChanged && !otherChanges) {
+        numberInput.value = numberInput.defaultValue;
+        showToast("員工資料沒有變更", "info");
+        return;
+      }
+      // 只調整列印順序時，不回寫畫面上的權限、班別或假額。
+      const payload = otherChanges ? { ...values } : {};
+      if (numberChanged) payload.employeeNumber = employeeNumber;
+      if (payload.workRegion === tr.dataset.workRegion) delete payload.workRegion;
+      if (payload.startDate === startDateInput.defaultValue) delete payload.startDate;
+      const result = await callSecureFunction("updateEmployee", { userId: tr.dataset.id, ...payload });
+      if (numberChanged && result?.employeeNumber !== employeeNumber) {
+        throw new Error("未確認序號已儲存，請重新整理後確認。");
+      }
+      saved = values;
+      numberInput.defaultValue = String(employeeNumber ?? "");
+      if (numberInput.value === enteredNumber) numberInput.value = numberInput.defaultValue;
+      tr.dataset.workRegion = normalizeWorkRegion(payload.workRegion ?? tr.dataset.workRegion);
+      if (Object.hasOwn(payload, "startDate")) startDateInput.defaultValue = payload.startDate;
+      if (Object.hasOwn(payload, "isActive")) {
+        tr.dataset.active = payload.isActive ? "active" : "inactive";
+        const status = tr.querySelector("[data-account-status]");
+        status.textContent = payload.isActive ? "啟用" : "停用";
+        status.className = payload.isActive ? "badge text-bg-success" : "badge text-bg-secondary";
+      }
+      applyEmployeeFilters();
+      showToast("員工資料已更新", "success");
+    } catch (error) {
+      showToast(`更新失敗：${error.message}`, "danger");
+    } finally {
+      button.disabled = false;
+    }
+  });
 }
 
 function bindEmployeeTransfer() {
@@ -722,7 +763,7 @@ function employeeEditorCard(row, users, shifts) {
         <div class="employee-editor-email">${escapeHtml(row.email || "")}</div>
       </div>
       <div class="employee-editor-actions">
-        <span class="badge text-bg-${enabled ? "success" : "secondary"}">${enabled ? "啟用" : "停用"}</span>
+        <span class="badge text-bg-${enabled ? "success" : "secondary"}" data-account-status>${enabled ? "啟用" : "停用"}</span>
         <span class="badge text-bg-light text-dark">${escapeHtml(role)}</span>
         <span class="badge text-bg-light text-dark">${row.workMode === "field" ? "外勤" : "內勤"}</span>
         ${row.attendanceRequired === false ? `<span class="badge text-bg-light text-dark">免打卡</span>` : ""}
@@ -732,9 +773,15 @@ function employeeEditorCard(row, users, shifts) {
       <div class="employee-editor-grid">
       <div class="employee-editor-section employee-editor-basic">
         <div class="employee-editor-section-title">基本資料</div>
-        <div class="employee-field">
-          <label class="form-label">姓名</label>
-          <input class="form-control form-control-sm" data-field="name" value="${escapeHtml(row.name || "")}">
+        <div class="employee-editor-identity">
+          <label class="employee-field">
+            <span class="form-label d-block">序號</span>
+            <input class="form-control form-control-sm" data-field="employeeNumber" inputmode="numeric" pattern="[0-9]+" title="出勤表列印順序，從 0 開始，未填排最後" value="${escapeHtml(String(row.employeeNumber ?? ""))}">
+          </label>
+          <label class="employee-field">
+            <span class="form-label d-block">姓名</span>
+            <input class="form-control form-control-sm" data-field="name" value="${escapeHtml(row.name || "")}">
+          </label>
         </div>
         <div class="employee-field">
           <label class="form-label">部門</label>
@@ -1450,19 +1497,24 @@ function bindCreateEmployeeForm() {
     submitButton.disabled = true;
 
     try {
-      await createEmployeeAccount({ name, department, email, password, workMode, workRegion, startDate });
-      showToast(`已建立 ${name} 的員工帳號`, "success");
+      const employeeNumber = parseEmployeeNumber(qs("#createEmployeeNumber").value);
+      const account = { name, department, email, password, workMode, workRegion, startDate };
+      if (employeeNumber !== null) account.employeeNumber = employeeNumber;
+      const result = await callSecureFunction("createEmployeeAccount", account);
+      if (employeeNumber !== null && result?.employeeNumber !== employeeNumber) {
+        showToast(`已建立 ${name} 的員工帳號，請確認序號是否已儲存。`, "warning");
+      } else {
+        showToast(`已建立 ${name} 的員工帳號`, "success");
+      }
       form.reset();
-      await renderEmployees();
+      await renderEmployees({ fromServer: true }).catch(() => {
+        showToast("帳號已建立，請重新整理以載入最新員工清單。", "warning");
+      });
     } catch (error) {
       showToast(`建立帳號失敗：${authErrorMessage(error)}`, "danger");
       submitButton.disabled = false;
     }
   });
-}
-
-async function createEmployeeAccount({ name, department, email, password, workMode, workRegion, startDate }) {
-  await callSecureFunction("createEmployeeAccount", { name, department, email, password, workMode, workRegion, startDate });
 }
 
 function authErrorMessage(error) {
@@ -1488,9 +1540,12 @@ function openAttendancePrintView(user, summaryRows, attendanceRows, approvedLeav
 }
 
 function openCompanyAttendancePrintView(users, allAttendanceRows, approvedLeaveRows, settings, period, correctDailyHours = false) {
+  const printOrder = ({ employeeNumber }) =>
+    Number.isSafeInteger(employeeNumber) && employeeNumber >= 0 ? employeeNumber : Infinity;
   const activeUsers = users
     .filter((user) => user.isActive !== false && user.attendanceRequired !== false)
-    .sort((a, b) => String(a.department || "").localeCompare(String(b.department || ""), "zh-Hant")
+    .sort((a, b) => printOrder(a) - printOrder(b)
+      || String(a.department || "").localeCompare(String(b.department || ""), "zh-Hant")
       || String(a.name || a.email || "").localeCompare(String(b.name || b.email || ""), "zh-Hant"));
   if (!activeUsers.length) {
     showToast("沒有可列印的啟用員工。", "warning");

@@ -1051,6 +1051,12 @@ body {
   gap: 10px;
 }
 
+.employee-editor-identity {
+  display: grid;
+  grid-template-columns: minmax(3rem, 27%) minmax(0, 1fr);
+  gap: 8px;
+}
+
 .employee-editor-work {
   grid-template-columns: minmax(180px, 1fr) repeat(2, minmax(86px, .45fr));
   align-items: end;

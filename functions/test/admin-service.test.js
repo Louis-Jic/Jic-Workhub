@@ -184,6 +184,165 @@ test("員工新增與編輯可設定地區與到職日期，省略欄位時保�
   assert.equal(db.documents.get("users/u1").startDate, "");
 });
 
+test("新增和完整編輯支援零號、未編號與省略保留，重號時不建立帳號", async () => {
+  const db = fakeFirestore({});
+  const audits = [];
+  let created = 0;
+  const auth = {
+    createUser: async () => ({ uid: "u" + ++created }),
+    getUser: async () => ({ displayName: "測試員工", disabled: false, customClaims: {} }),
+    updateUser: async () => {},
+    setCustomUserClaims: async () => {}
+  };
+  const handlers = handlersFor(db, {}, "admin", {
+    getAuthClient: () => auth,
+    audit: async (action, actor, details) => audits.push(details)
+  });
+  const base = { name: "測試員工", department: "測試部門" };
+  const create = (employeeNumber) => handlers.createEmployeeAccount({
+    auth: { uid: "actor" },
+    data: { ...base, email: `employee${created + 1}@example.test`, password: "測試密碼12345678", employeeNumber }
+  });
+  const edit = (extra) => handlers.updateEmployee({
+    auth: { uid: "actor" },
+    data: { ...base, userId: "u1", role: "employee", annualLeaveHours: 24, compensatoryLeaveHours: 4, ...extra }
+  });
+  await assert.rejects(create(-1), { code: "invalid-argument" });
+  assert.equal(created, 0);
+  assert.deepEqual(await create(0), { userId: "u1", employeeNumber: 0 });
+  assert.equal(db.documents.get("users/u1").employeeNumber, 0);
+  assert.equal(audits.at(-1).employeeNumber, 0);
+  await assert.rejects(create(0), { code: "failed-precondition", message: /員工序號 0/ });
+  assert.equal(created, 1);
+  assert.equal(db.documents.has("users/u2"), false);
+  assert.deepEqual(await create(null), { userId: "u2", employeeNumber: null });
+  assert.deepEqual(await create(undefined), { userId: "u3" });
+  assert.equal(Object.hasOwn(db.documents.get("users/u3"), "employeeNumber"), false);
+  assert.deepEqual(await edit({}), { success: true });
+  assert.equal(db.documents.get("users/u1").employeeNumber, 0);
+  assert.deepEqual(await edit({ employeeNumber: 7 }), { success: true, employeeNumber: 7 });
+  assert.equal(audits.at(-1).before.employeeNumber, 0);
+  assert.equal(audits.at(-1).after.employeeNumber, 7);
+  assert.deepEqual(await edit({ employeeNumber: null }), { success: true, employeeNumber: null });
+  assert.equal(db.documents.get("users/u1").employeeNumber, null);
+  assert.equal(audits.at(-1).after.employeeNumber, null);
+});
+
+test("建立登入帳號期間若序號已被使用，撤回新帳號並保留原有序號", async () => {
+  const db = fakeFirestore({});
+  const removed = [];
+  const auth = {
+    createUser: async () => {
+      await db.doc("users/other").set({ isActive: true, employeeNumber: 0 });
+      return { uid: "new" };
+    },
+    setCustomUserClaims: async () => {},
+    deleteUser: async (uid) => removed.push(uid)
+  };
+  const handlers = handlersFor(db, {}, "admin", { getAuthClient: () => auth });
+  await assert.rejects(handlers.createEmployeeAccount({
+    auth: { uid: "actor" },
+    data: { name: "新人", department: "測試", email: "new@example.test", password: "測試密碼12345678", employeeNumber: 0 }
+  }), { code: "failed-precondition" });
+  assert.deepEqual(removed, ["new"]);
+  assert.equal(db.documents.has("users/new"), false);
+  assert.equal(db.documents.get("users/other").employeeNumber, 0);
+});
+
+test("管理員單獨修改序號只寫入序號和更新資訊，停用者不占用序號", async () => {
+  const original = {
+    name: "員工", department: "測試", role: "employee", isActive: true, annualLeaveHours: 0,
+    compensatoryLeaveHours: 12, workRegion: "central", startDate: "2026-05-10", managerId: "actor"
+  };
+  const db = fakeFirestore({
+    "users/u1": original,
+    "users/u2": { isActive: false, employeeNumber: 0 },
+    "users/u3": { employeeNumber: 11 }
+  });
+  const audits = [];
+  const update = (employeeNumber, role = "admin") => handlersFor(db, {}, role, {
+    getAuthClient: () => assert.fail("單獨設定序號不應存取登入帳號"),
+    audit: async (action, actor, details) => audits.push({ action, details })
+  }).updateEmployee({ auth: { uid: "actor" }, data: { userId: "u1", employeeNumber } });
+  await assert.rejects(update(1, "manager"), /只有管理員/);
+  for (const value of [-1, 0.5, "0", "", false, [], {}, Infinity, NaN, Number.MAX_SAFE_INTEGER + 1]) {
+    await assert.rejects(update(value), { code: "invalid-argument" });
+  }
+  await assert.rejects(update(11), { code: "failed-precondition", message: /員工序號 11/ });
+  assert.equal(audits.length, 0);
+  assert.deepEqual(db.documents.get("users/u1"), original);
+  assert.deepEqual(await update(0), { success: true, employeeNumber: 0 });
+  assert.deepEqual(db.documents.get("users/u2"), { isActive: false, employeeNumber: 0 });
+  const { updatedAt, ...saved } = db.documents.get("users/u1");
+  assert.ok(updatedAt);
+  assert.deepEqual(saved, { ...original, employeeNumber: 0, updatedBy: "actor" });
+  assert.equal(audits[0].action, "employee.updated");
+  assert.equal(audits[0].details.before.employeeNumber, null);
+  assert.equal(audits[0].details.after.employeeNumber, 0);
+  await update(0);
+  assert.deepEqual(await update(null), { success: true, employeeNumber: null });
+  assert.equal(audits.at(-1).details.before.employeeNumber, 0);
+  assert.equal(audits.at(-1).details.after.employeeNumber, null);
+  await update(Number.MAX_SAFE_INTEGER);
+  assert.equal(db.documents.get("users/u1").employeeNumber, Number.MAX_SAFE_INTEGER);
+});
+
+test("離職停用後可將零號給新人，舊版重新啟用時須先處理重號", async () => {
+  const base = { name: "原員工", department: "測試", role: "employee", annualLeaveHours: 0, compensatoryLeaveHours: 8 };
+  const db = fakeFirestore({ "users/old": { ...base, employeeNumber: 0, isActive: true } });
+  const loginChanges = [];
+  const auth = {
+    createUser: async () => ({ uid: "new" }),
+    getUser: async () => ({ disabled: loginChanges.at(-1) ?? false, customClaims: {} }),
+    updateUser: async (uid, changes) => loginChanges.push(changes.disabled),
+    setCustomUserClaims: async () => {}
+  };
+  const handlers = handlersFor(db, {}, "admin", { getAuthClient: () => auth });
+  const edit = (extra) => handlers.updateEmployee({
+    auth: { uid: "actor" }, data: { ...base, userId: "old", ...extra }
+  });
+  await edit({ isActive: false });
+  assert.equal(db.documents.get("users/old").employeeNumber, 0);
+  await handlers.createEmployeeAccount({
+    auth: { uid: "actor" },
+    data: { name: "新人", department: "測試", email: "new@example.test", password: "測試密碼12345678", employeeNumber: 0 }
+  });
+  await edit({ name: "停用員工" });
+  assert.equal(db.documents.get("users/old").isActive, false);
+  await assert.rejects(edit({ isActive: true }), { code: "failed-precondition", message: /員工序號 0/ });
+  assert.deepEqual(loginChanges, [true, true]);
+  assert.equal(db.documents.get("users/old").isActive, false);
+  assert.equal(db.documents.get("users/old").employeeNumber, 0);
+  assert.equal(db.documents.get("users/new").employeeNumber, 0);
+  assert.deepEqual(await edit({ isActive: true, employeeNumber: 1 }), { success: true, employeeNumber: 1 });
+  assert.equal(loginChanges.at(-1), false);
+  assert.equal(db.documents.get("users/old").isActive, true);
+  assert.equal(db.documents.get("users/old").employeeNumber, 1);
+});
+
+test("重新啟用過程中序號被占用，交易再次檢查並復原登入狀態", async () => {
+  const db = fakeFirestore({ "users/old": { isActive: false, employeeNumber: 5 } });
+  const loginChanges = [];
+  const auth = {
+    getUser: async () => {
+      await db.doc("users/other").set({ isActive: true, employeeNumber: 5 });
+      return { disabled: true, customClaims: {} };
+    },
+    updateUser: async (uid, data) => loginChanges.push(data.disabled),
+    setCustomUserClaims: async () => {}
+  };
+  const handlers = handlersFor(db, {}, "admin", { getAuthClient: () => auth });
+  await assert.rejects(handlers.updateEmployee({
+    auth: { uid: "actor" },
+    data: {
+      userId: "old", name: "原員工", department: "測試", role: "employee", isActive: true,
+      annualLeaveHours: 0, compensatoryLeaveHours: 8
+    }
+  }), { code: "failed-precondition", message: /員工序號 5/ });
+  assert.deepEqual(loginChanges, [false, true]);
+  assert.deepEqual(db.documents.get("users/old"), { isActive: false, employeeNumber: 5 });
+});
+
 function employeeImportFixture(role = "admin") {
   const db = fakeFirestore({
     "users/actor": { name: "管理員", email: "admin@example.test", role, department: "管理部" },

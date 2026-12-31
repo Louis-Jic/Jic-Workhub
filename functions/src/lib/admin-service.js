@@ -6,6 +6,7 @@ const { HttpsError } = require("firebase-functions/v2/https");
 const { calculateHoursExcludingLunch, todayKeyTaipei } = require("../core");
 const { isCalendarDate: isEmploymentDate } = require("./employment");
 const { createEmployeeImportHandlers } = require("./employee-import");
+const { validateEmployeeNumber, assertEmployeeNumberAvailable } = require("./employee-number");
 const { calendarSnapshotState, officialImportPreview, appendHolidayProjection, projectManagedCalendars } = require("./taiwan-holiday-import");
 const { WORK_REGION_LABELS, normalizeWorkRegion } = require("./work-regions");
 const { payableLeaveHours, typhoonLeaveDateHours } = require("./typhoon-leave");
@@ -61,6 +62,9 @@ function timeMinutes(value) {
 
 function optionalEmployeeFields(data) {
   const fields = {};
+  if (data?.employeeNumber !== undefined) {
+    fields.employeeNumber = validateEmployeeNumber(data.employeeNumber);
+  }
   const region = data?.workRegion;
   if (region !== undefined) {
     if (region !== "" && !normalizeWorkRegion(region)) {
@@ -81,6 +85,7 @@ function optionalEmployeeFields(data) {
 function publicUserState(user) {
   if (!user) return null;
   return {
+    employeeNumber: user.employeeNumber ?? null,
     name: user.name || "",
     department: user.department || "",
     role: user.role || "",
@@ -194,6 +199,30 @@ function createAdminHandlers({
     return snap.exists ? cleanText(snap.data().name || snap.data().email, 120) : "";
   }
 
+  async function saveEmployee(ref, data, before = null) {
+    if (!before && data.employeeNumber === undefined) {
+      await ref.set(data);
+      return null;
+    }
+    return db.runTransaction(async (transaction) => {
+      const previous = before ? (await transaction.get(ref)).data() : null;
+      if (before && !previous) throw new HttpsError("not-found", "找不到員工資料。");
+      if (before && data.isActive !== undefined && (previous.isActive === false) !== (before.isActive === false)) {
+        throw new HttpsError("failed-precondition", "員工啟用狀態已變更，請重新載入後再儲存。");
+      }
+      const next = { ...previous, ...data };
+      if (next.isActive !== false && next.employeeNumber != null
+        && (previous?.isActive === false || previous?.employeeNumber !== next.employeeNumber)) {
+        // 同一交易內檢查所有現有員工，使同時編號的兩筆異動不能占用同一號碼。
+        const { docs } = await transaction.get(db.collection("users"));
+        assertEmployeeNumberAvailable(docs, ref.id, next);
+      }
+      if (before) transaction.update(ref, data);
+      else transaction.create(ref, data);
+      return previous;
+    });
+  }
+
   async function createEmployeeAccount(request) {
     const admin = await profileFor(request.auth.uid);
     requireAdmin(admin);
@@ -212,6 +241,11 @@ function createAdminHandlers({
       throw new HttpsError("invalid-argument", "初始密碼至少需要 8 個字元。");
     }
 
+    // 先排除已占用的序號，避免為這類錯誤建立登入帳號。交易內會再核對一次。
+    if (optionalFields.employeeNumber != null) {
+      const users = await db.collection("users").get();
+      assertEmployeeNumberAvailable(users.docs, null, optionalFields);
+    }
     const auth = getAuthClient();
     let authUser;
     try {
@@ -223,7 +257,7 @@ function createAdminHandlers({
         emailVerified: false
       });
       await auth.setCustomUserClaims(authUser.uid, { role: "employee", department });
-      await db.doc(`users/${authUser.uid}`).set({
+      await saveEmployee(db.doc(`users/${authUser.uid}`), {
         name,
         email,
         department,
@@ -252,27 +286,46 @@ function createAdminHandlers({
       email,
       ...optionalFields
     });
-    return { userId: authUser.uid };
+    const result = { userId: authUser.uid };
+    if (optionalFields.employeeNumber !== undefined) result.employeeNumber = optionalFields.employeeNumber;
+    return result;
   }
 
   async function updateEmployee(request) {
     const admin = await profileFor(request.auth.uid);
     requireAdmin(admin);
     const userId = cleanText(request.data?.userId, 128);
-    if (!userId) throw new HttpsError("invalid-argument", "缺少員工編號。");
+    if (!userId || userId.includes("/")) throw new HttpsError("invalid-argument", "員工識別碼格式不正確。");
     const employeeSnap = await db.doc(`users/${userId}`).get();
     if (!employeeSnap.exists) throw new HttpsError("not-found", "找不到員工資料。");
-    const before = employeeSnap.data();
+    let before = employeeSnap.data();
+    const optionalFields = optionalEmployeeFields(request.data);
+    if (optionalFields.employeeNumber !== undefined && Object.keys(request.data).every((field) =>
+      field === "userId" || field === "employeeNumber")) {
+      const employeeNumber = optionalFields.employeeNumber;
+      before = await saveEmployee(employeeSnap.ref, {
+        employeeNumber, updatedBy: admin.id, updatedAt: FieldValue.serverTimestamp()
+      }, before);
+      await audit("employee.updated", admin, {
+        targetUserId: userId,
+        department: before.department || "",
+        before: { employeeNumber: before.employeeNumber ?? null },
+        after: { employeeNumber }
+      });
+      return { success: true, employeeNumber };
+    }
     const role = cleanText(request.data?.role, 20);
     const name = cleanText(request.data?.name, 120);
     const department = cleanText(request.data?.department, 120);
     const workMode = cleanText(request.data?.workMode, 20) || "office";
-    const optionalFields = optionalEmployeeFields(request.data);
     const attendanceRequired = request.data?.attendanceRequired !== false;
     if (!name || !department || !ROLES.has(role) || !WORK_MODES.has(workMode)) {
       throw new HttpsError("invalid-argument", "姓名、部門或角色設定不正確。");
     }
-    const isActive = request.data?.isActive !== false;
+    if (request.data.isActive !== undefined && typeof request.data.isActive !== "boolean") {
+      throw new HttpsError("invalid-argument", "啟用狀態格式不正確。");
+    }
+    const isActive = request.data.isActive ?? (before.isActive !== false);
     if (userId === admin.id && (!isActive || role !== "admin")) {
       throw new HttpsError("failed-precondition", "不能停用自己或移除自己的管理員權限。");
     }
@@ -300,6 +353,11 @@ function createAdminHandlers({
       updatedAt: FieldValue.serverTimestamp()
     };
 
+    // 復職時先擋下已被使用的舊序號，避免提前開啟登入。寫入交易還會再次檢查。
+    if (before.isActive === false && isActive) {
+      const users = await db.collection("users").get();
+      assertEmployeeNumberAvailable(users.docs, userId, { ...before, ...payload });
+    }
     const auth = getAuthClient();
     const oldAuthUser = await auth.getUser(userId);
     try {
@@ -309,13 +367,18 @@ function createAdminHandlers({
         role,
         department
       });
-      await employeeSnap.ref.set(payload, { merge: true });
+      before = await saveEmployee(employeeSnap.ref, payload, before);
     } catch (error) {
-      await auth.updateUser(userId, {
-        displayName: oldAuthUser.displayName || before.name || "",
-        disabled: oldAuthUser.disabled
-      }).catch(() => {});
-      await auth.setCustomUserClaims(userId, oldAuthUser.customClaims || {}).catch(() => {});
+      const restored = await Promise.allSettled([
+        auth.updateUser(userId, {
+          displayName: oldAuthUser.displayName || before.name || "",
+          disabled: before.isActive === false || oldAuthUser.disabled
+        }),
+        auth.setCustomUserClaims(userId, oldAuthUser.customClaims || {})
+      ]);
+      if (restored.some((result) => result.status === "rejected")) {
+        throw new HttpsError("internal", "員工資料儲存失敗，登入帳號未能完整復原，請立即確認帳號狀態與權限。");
+      }
       throw error;
     }
     await audit("employee.updated", admin, {
@@ -324,7 +387,9 @@ function createAdminHandlers({
       before: publicUserState(before),
       after: publicUserState({ ...before, ...payload })
     });
-    return { success: true };
+    const result = { success: true };
+    if (optionalFields.employeeNumber !== undefined) result.employeeNumber = optionalFields.employeeNumber;
+    return result;
   }
 
   async function reviewHrRequest(request) {
